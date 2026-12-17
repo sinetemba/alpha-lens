@@ -1,5 +1,6 @@
 import json
 import time
+from pathlib import Path
 from typing import Any, List, Dict, Optional
 from app.config.settings import settings
 from loguru import logger
@@ -15,6 +16,14 @@ _INSTRUMENT_TYPE_MAP = {
     "BND": "Bond",
     "CASH": "Cash",
 }
+
+
+# Cookies harvested by scripts/ee_manual_login.py - a manual (passkey) login
+# still works while EasyID rejects the password flow. Under data/ so it's
+# gitignored and dockerignored - a session cookie IS the logged-in session.
+# Anchored at the repo root (the writer's location), NOT CWD-relative - a
+# scheduled task running elsewhere must still find it.
+EE_COOKIES_FILE = Path(__file__).resolve().parents[2] / "data" / "ee_cookies.json"
 
 
 class AuthError(Exception):
@@ -61,6 +70,13 @@ class EasyEquitiesCollector:
         self._client: Any | None = None
         self._client_authenticated = False
         self.account_locked = False
+        # Set when data/ee_cookies.json existed but probed expired - the
+        # actionable fix is re-running scripts\ee_manual_login.py.
+        self.saved_session_expired = False
+        # Password login is disabled (see _login) - a failed auth means the
+        # user must run scripts\ee_manual_login.py, so the UI can say so
+        # instead of the generic "check your credentials".
+        self.manual_login_required = False
 
     def _call_with_retry(self, label: str, fn):
         """Run a callable with exponential-backoff retries.
@@ -148,30 +164,72 @@ class EasyEquitiesCollector:
             logger.error(f"Error creating EasyEquities client: {e}")
             return None
 
+    def _apply_saved_session(self, client) -> bool:
+        """Seed cookies harvested by scripts/ee_manual_login.py and probe
+        whether they're still valid.
+
+        Runs before _platform_login: a manual passkey sign-in can succeed
+        while EasyID rejects the password flow outright, so valid harvested
+        cookies skip the password POST entirely.
+        """
+        from easy_equities_client import constants
+
+        if not EE_COOKIES_FILE.exists():
+            return False
+        try:
+            cookies = json.loads(EE_COOKIES_FILE.read_text())
+            for c in cookies:
+                client.session.cookies.set(
+                    c["name"], c["value"],
+                    domain=c.get("domain"), path=c.get("path") or "/")
+            probe = client.session.get(
+                client._url(constants.PLATFORM_ACCOUNT_OVERVIEW_PATH),
+                timeout=30, allow_redirects=False)
+        except Exception as e:
+            logger.warning(f"Could not use {EE_COOKIES_FILE}: {e}")
+            return False
+        if probe.status_code == 200:
+            logger.info("EasyEquities: authenticated via harvested session cookies")
+            return True
+        # 3xx back to the login page = expired - fall through to the
+        # password flow, and flag it so the error message can name the fix.
+        self.saved_session_expired = True
+        logger.info("EasyEquities: harvested session cookies expired")
+        return False
+
     def _login(self, client) -> bool:
-        """Authenticate the client. Returns True on success."""
+        """Authenticate the client. Returns True on success.
+
+        Harvested-cookie sessions only - the EasyID password flow is
+        disabled: it is rejected outright on this account and every POST
+        risks extending the lockout. The user signs in once in a real
+        browser via scripts/ee_manual_login.py (passkey/2FA works), which
+        writes data/ee_cookies.json for _apply_saved_session to consume.
+        _platform_login stays for when EE accepts passwords again.
+        """
         if self._client is client and self._client_authenticated:
             return True
+        self.saved_session_expired = False
 
         def _do_login():
-            try:
-                self._platform_login(client)
-            except AuthError:
-                raise
-            except Exception as e:
-                if _is_auth_failure(e):
-                    # Class name only - the raw exception can echo response
-                    # bodies that may carry session details.
-                    raise AuthError(
-                        f"EasyEquities login rejected: {e.__class__.__name__}")
-                raise
-            return True
+            if self._apply_saved_session(client):
+                return True
+            raise AuthError(
+                "EasyEquities manual sign-in required - run "
+                "`python scripts\\ee_manual_login.py` (a browser opens for "
+                "passkey/2FA; the session is saved to data/ee_cookies.json)"
+                + (" - the previously saved session expired"
+                   if self.saved_session_expired else "")
+            )
 
         success = bool(self._call_with_retry("EasyEquities login", _do_login))
         if success:
             self._client = client
             self._client_authenticated = True
             self.account_locked = False
+            self.manual_login_required = False
+        else:
+            self.manual_login_required = True
         return success
 
     def _platform_login(self, client) -> None:

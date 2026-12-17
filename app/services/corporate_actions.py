@@ -14,6 +14,7 @@ from loguru import logger
 from sqlalchemy.orm import Session
 
 from app.collectors.yfinance import YFinanceCollector
+from app.models.base import utcnow_naive
 from app.models.portfolio import EXCLUDED_PORTFOLIO_SYMBOLS, PortfolioHolding
 
 
@@ -28,6 +29,7 @@ def apply_recent_splits(db: Session, symbols: list, since: date) -> list:
 
     collector = YFinanceCollector()
     applied = set()
+    today = utcnow_naive().date()
     for symbol in symbols:
         if symbol in EXCLUDED_PORTFOLIO_SYMBOLS:
             continue
@@ -50,10 +52,11 @@ def apply_recent_splits(db: Session, symbols: list, since: date) -> list:
                 factor = float(ratio)
             except (AttributeError, TypeError, ValueError):
                 continue
-            if factor <= 0 or ex_ts.date() < since:
-                # A split dated exactly `since` is inside the window - the
-                # logged split transaction dedups it, so including it is
-                # free and a missed run can't strand it past the window.
+            if factor <= 0 or ex_ts.date() < since or ex_ts.date() > today:
+                # `since` inclusive: the logged split transaction dedups it,
+                # so including the boundary is free and a missed run can't
+                # strand it. `today` exclusive: an announced-but-not-yet-ex
+                # split must not rescale early (and then dedup the real date).
                 continue
             already = db.query(PortfolioTransaction).filter(
                 PortfolioTransaction.symbol == symbol,

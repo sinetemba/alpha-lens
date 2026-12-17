@@ -53,7 +53,18 @@ EE_ACCOUNT_LOCKED_MESSAGE = (
     "🔒 **EasyEquities has locked this account.** Check the email on your "
     "EasyEquities account for an unlock or verification message (EasyID), or "
     "sign in on the EasyEquities website to resolve it, then click "
-    "**Refresh Portfolio** to retry."
+    "**Refresh Portfolio** to retry. A passkey sign-in can still work while "
+    "the password is rejected: run `python scripts\\ee_manual_login.py` once "
+    "and syncs will reuse that session."
+)
+
+EE_MANUAL_LOGIN_MESSAGE = (
+    "🔑 **EasyEquities sign-in required.** The app no longer logs in with "
+    "your password - EasyID rejects it (the account is locked) and retrying "
+    "risks keeping it locked. Sign in once in your browser instead: run "
+    "`python scripts\\ee_manual_login.py` - it opens a window for your "
+    "passkey/2FA - then click **Refresh Portfolio**. Syncs reuse that "
+    "session until EasyEquities expires it (re-run the script then)."
 )
 
 
@@ -312,7 +323,9 @@ def show_portfolio(db: Session):
                 if accounts:
                     st.session_state["ee_accounts"] = accounts
                 else:
-                    if getattr(collector, "account_locked", False):
+                    if getattr(collector, "manual_login_required", False):
+                        st.warning(EE_MANUAL_LOGIN_MESSAGE)
+                    elif getattr(collector, "account_locked", False):
                         st.error(EE_ACCOUNT_LOCKED_MESSAGE)
                     else:
                         error_msg = "Could not fetch accounts. Check your EasyEquities credentials."
@@ -1393,8 +1406,12 @@ def _cached_moneyweb_prices(symbols_and_types: tuple) -> dict:
 def _render_ee_sync_failure(collector: EasyEquitiesCollector, holdings: list) -> None:
     """Sync-failure notice. A locked account gets its own message - the fix
     is account-side (unlock email / sign in on the site), so a generic
-    'check your credentials' warning would send the user the wrong way."""
-    if getattr(collector, "account_locked", False):
+    'check your credentials' warning would send the user the wrong way.
+    Manual-login-required gets its own too - the actionable step is running
+    ee_manual_login.py once, not checking .env credentials."""
+    if getattr(collector, "manual_login_required", False):
+        st.warning(f"{EE_MANUAL_LOGIN_MESSAGE} Showing the most recent database values.")
+    elif getattr(collector, "account_locked", False):
         st.error(f"{EE_ACCOUNT_LOCKED_MESSAGE} Showing the most recent database values.")
     else:
         error_detail = f" Error: {collector.last_error}" if collector.last_error else ""

@@ -290,7 +290,9 @@ def sync_portfolio_from_easyequities(
     record_source(db, "easyequities", ee_holdings is not None,
                   None if ee_holdings is not None else (getattr(collector, "last_error", None) or "fetch failed"))
     if ee_holdings is None:
-        if getattr(collector, "account_locked", False):
+        if getattr(collector, "manual_login_required", False):
+            _notify_manual_login_required(db)
+        elif getattr(collector, "account_locked", False):
             _notify_account_locked(db)
         return None, []
 
@@ -544,7 +546,10 @@ def _notify_account_locked(db: Session) -> None:
                 "so holdings cannot sync. Check the email on your EasyEquities "
                 "account for an unlock or verification message, or sign in on "
                 "the EasyEquities website to resolve it - sync resumes on its "
-                "own once the account is unlocked."
+                "own once the account is unlocked. A passkey sign-in can still "
+                "work while the password is rejected: run "
+                "`python scripts\\ee_manual_login.py` once and syncs reuse "
+                "that session."
             ),
         )
         # create_notification only flushes - persist it (and the pending
@@ -553,6 +558,34 @@ def _notify_account_locked(db: Session) -> None:
     except Exception as e:
         db.rollback()
         logger.warning(f"Could not record account-locked notification: {e}")
+
+
+def _notify_manual_login_required(db: Session) -> None:
+    """System notification when the saved EE session is missing/expired.
+
+    The password flow is disabled - the only login path is the manual
+    browser sign-in that writes data/ee_cookies.json. Dedup on
+    (type, title, symbol) keeps this to ~one row a day.
+    """
+    try:
+        from app.notifications.notification_service import NotificationService
+        NotificationService(db).create_notification(
+            notification_type="system",
+            title="EasyEquities sign-in required",
+            message=(
+                "The app no longer logs in to EasyEquities with a password "
+                "(EasyID rejects it), so holdings cannot sync until you sign "
+                "in once manually: run `python scripts\\ee_manual_login.py` - "
+                "a browser opens for your passkey/2FA - then the next sync "
+                "reuses that session. Re-run the script when it expires."
+            ),
+        )
+        # create_notification only flushes - persist it (and the pending
+        # source-health row) now, since the failed sync commits nothing.
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"Could not record sign-in-required notification: {e}")
 
 
 def _notify_silent_accounts(db: Session, portfolio_id: int, accounts: set) -> None:

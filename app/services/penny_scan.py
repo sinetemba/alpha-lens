@@ -671,6 +671,10 @@ def check_near_low_alerts(
         )
         created += 1
     if created:
+        # create_notification is flush-only - persist the alert rows rather
+        # than relying on a later caller's commit (the snapshot committed
+        # above, so this is notification-only).
+        db.commit()
         notifier.send_pending_notifications()
     return created
 

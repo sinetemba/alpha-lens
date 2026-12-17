@@ -81,6 +81,9 @@ def _run_notification_checks(db: Session) -> None:
         notifier.check_technical_alerts()
         notifier.check_news_alerts()
         notifier.send_pending_notifications()
+        # create_notification is flush-only - commit the freshly-raised
+        # alert rows here rather than relying on a later caller's commit.
+        db.commit()
     except Exception as e:
         logger.error(f"Notification checks failed: {e}")
 

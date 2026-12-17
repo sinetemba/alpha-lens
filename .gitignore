@@ -44,6 +44,11 @@ data/*.sqlite3
 # Database backups (contain holdings - never commit)
 data/backups/
 
+# EasyEquities live session (harvested cookies ARE a logged-in session -
+# same exposure as credentials) and the Playwright profile that produced it
+data/ee_cookies.json
+data/ee_browser_profile/
+
 # Runtime state
 data/.twelve_data_usage
 data/.updater_last_logon

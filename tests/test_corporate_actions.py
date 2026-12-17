@@ -115,6 +115,18 @@ def test_consolidation_reduces_quantity(db_session, monkeypatch):
     assert tx.quantity == pytest.approx(-80.0)
 
 
+def test_future_dated_split_is_not_applied_early(db_session, monkeypatch):
+    """An announced-but-not-yet-ex split must not rescale now - the logged
+    transaction would also dedup the real ex-date."""
+    holding = _holding(db_session)
+    _stub_collector(monkeypatch, _splits(("2030-01-15", 2.0)))
+
+    assert apply_recent_splits(db_session, ["NPN"], since=date(2026, 12, 1)) == []
+    db_session.refresh(holding)
+    assert holding.quantity == pytest.approx(100.0)
+    assert db_session.query(PortfolioTransaction).count() == 0
+
+
 def test_symbol_without_holdings_is_skipped(db_session, monkeypatch):
     _stub_collector(monkeypatch, _splits(("2026-12-10", 2.0)))
 

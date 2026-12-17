@@ -233,7 +233,11 @@ def _save_spot_prices(db: Session, prices: list) -> None:
             existing_today.timestamp = today_start
             existing_today.fetched_at = now
         else:
-            db.add(StockPrice(stock_id=stock.id, symbol=symbol, timestamp=today_start, close_price=price))
+            # fetched_at must be set here too: without it the staleness check
+            # reads the day-midnight timestamp as ancient and pays for a
+            # refetch on the very next render.
+            db.add(StockPrice(stock_id=stock.id, symbol=symbol, timestamp=today_start,
+                            close_price=price, fetched_at=now))
     try:
         db.commit()
     except IntegrityError:

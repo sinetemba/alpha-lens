@@ -200,7 +200,11 @@ def _save_latest_rates(db: Session, latest_rates: dict[str, float]) -> None:
             existing_today.timestamp = today_start
             existing_today.fetched_at = now
         else:
-            db.add(StockPrice(stock_id=stock.id, symbol=yf_symbol, timestamp=today_start, close_price=close))
+            # fetched_at must be set here too: without it the staleness check
+            # reads the day-midnight timestamp as ancient and pays for a
+            # refetch on the very next render.
+            db.add(StockPrice(stock_id=stock.id, symbol=yf_symbol, timestamp=today_start,
+                            close_price=close, fetched_at=now))
 
     try:
         db.commit()
