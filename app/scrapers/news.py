@@ -23,6 +23,19 @@ _COMMON_JSE_SYMBOLS = {
 }
 
 
+def match_symbols(text: str, symbols) -> set:
+    """All symbols from `symbols` mentioned in `text` (whole-word match).
+
+    Word-boundary matching is required: a plain substring check attributes
+    "REM" inside "REMARK" or "BID" inside "BIDEN" to those stocks.
+    """
+    text_upper = text.upper()
+    return {
+        symbol for symbol in symbols
+        if re.search(rf"\b{re.escape(symbol)}\b", text_upper)
+    }
+
+
 class NewsScraper:
     """News scraper that aggregates and processes news articles."""
 
@@ -123,24 +136,19 @@ class NewsScraper:
             logger.error(f"Error building article {article_data.get('url')!r}: {e}")
             return None
 
-    def _extract_stock_symbol(self, text: str) -> Optional[str]:
-        """Extract a JSE stock symbol from text (whole-word match only).
-
-        Word-boundary matching is required: a plain substring check attributes
-        "REM" inside "REMARK" or "BID" inside "BIDEN" to those stocks.
-        """
+    def _extract_stock_symbols(self, text: str) -> set:
+        """All known JSE symbols mentioned in text (whole-word match only)."""
         if self._known_symbols is None:
             db_symbols = {row[0] for row in self.db.query(Stock.symbol).all()}
             self._known_symbols = db_symbols | _COMMON_JSE_SYMBOLS
+        return match_symbols(text, self._known_symbols)
 
-        text_upper = text.upper()
-
-        for symbol in self._known_symbols:
-            # Matches "Naspers (NPN)" and "NPN.JO" but not "SOLar" or "BIDEN".
-            if re.search(rf"\b{re.escape(symbol)}\b", text_upper):
-                return symbol
-
-        return None
+    def _extract_stock_symbol(self, text: str) -> Optional[str]:
+        """The stored attribution for an article that can only hold one
+        symbol. Deterministic (alphabetically first mentioned) - the old
+        set-iteration order made the pick arbitrary."""
+        matched = self._extract_stock_symbols(text)
+        return min(matched) if matched else None
 
     def get_recent_news(self, days: int = 7, symbol: Optional[str] = None) -> List[NewsArticle]:
         """Get recent news articles."""

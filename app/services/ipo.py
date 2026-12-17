@@ -136,6 +136,11 @@ def update_ipo_listings(db: Session, collector=None) -> int:
             stock_symbol=listing.symbol,
             metadata={"source_url": listing.source_url},
         )
+    if alerted:
+        # create_notification only flushes - the listings committed above, so
+        # this commit is notification-only (the manual "Scan SENS now" path
+        # has no later commit to ride on).
+        db.commit()
     if new_listings:
         logger.info(
             f"SENS scan: {len(new_listings)} new IPO-shaped announcement(s), "

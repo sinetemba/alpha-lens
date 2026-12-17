@@ -18,7 +18,7 @@ from typing import Optional
 from urllib.parse import urlparse
 
 from loguru import logger
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.models.base import utcnow_naive
@@ -92,7 +92,11 @@ class SourceStatus:
 
 
 def source_statuses(db: Session) -> list[SourceStatus]:
-    """Status of every source that has recorded at least once."""
+    """Status of every source that has recorded at least once.
+
+    Three grouped queries total - a per-source detail/first-failure lookup
+    used to cost ~2 queries per source (~40-50 on a Settings render).
+    """
     rows = db.query(
         UpdaterRun.job_name, UpdaterRun.success,
         func.max(UpdaterRun.finished_at),
@@ -103,22 +107,46 @@ def source_statuses(db: Session) -> list[SourceStatus]:
     for job_name, success, at in rows:
         latest.setdefault(job_name, {})[bool(success)] = at
 
+    # Latest failure detail per source, via a grouped join on max finished_at.
+    fail_max = db.query(
+        UpdaterRun.job_name.label("jn"),
+        func.max(UpdaterRun.finished_at).label("lf"),
+    ).filter(
+        UpdaterRun.job_name.like(f"{PREFIX}%"), UpdaterRun.success.is_(False)
+    ).group_by(UpdaterRun.job_name).subquery()
+    details = {
+        jn: detail for jn, detail in db.query(
+            UpdaterRun.job_name, UpdaterRun.detail
+        ).join(
+            fail_max,
+            (UpdaterRun.job_name == fail_max.c.jn)
+            & (UpdaterRun.finished_at == fail_max.c.lf),
+        ).filter(UpdaterRun.success.is_(False)).all()
+    }
+
+    # First failure after each source's last success: one outer-joined MIN().
+    ok_max = db.query(
+        UpdaterRun.job_name.label("jn"),
+        func.max(UpdaterRun.finished_at).label("lo"),
+    ).filter(
+        UpdaterRun.job_name.like(f"{PREFIX}%"), UpdaterRun.success.is_(True)
+    ).group_by(UpdaterRun.job_name).subquery()
+    failing_since_map = dict(db.query(
+        UpdaterRun.job_name, func.min(UpdaterRun.finished_at)
+    ).outerjoin(ok_max, ok_max.c.jn == UpdaterRun.job_name).filter(
+        UpdaterRun.job_name.like(f"{PREFIX}%"),
+        UpdaterRun.success.is_(False),
+        or_(ok_max.c.lo.is_(None), UpdaterRun.finished_at > ok_max.c.lo),
+    ).group_by(UpdaterRun.job_name).all())
+
     statuses = []
     for job_name, by_outcome in latest.items():
         last_ok, last_fail = by_outcome.get(True), by_outcome.get(False)
         failing_since = detail = None
         if last_fail is not None:
-            detail_row = db.query(UpdaterRun.detail).filter(
-                UpdaterRun.job_name == job_name, UpdaterRun.success.is_(False),
-            ).order_by(UpdaterRun.finished_at.desc()).first()
-            detail = detail_row[0] if detail_row else None
+            detail = details.get(job_name)
             if last_ok is None or last_fail > last_ok:
-                first = db.query(func.min(UpdaterRun.finished_at)).filter(
-                    UpdaterRun.job_name == job_name,
-                    UpdaterRun.success.is_(False),
-                    *( [UpdaterRun.finished_at > last_ok] if last_ok else [] ),
-                ).scalar()
-                failing_since = first
+                failing_since = failing_since_map.get(job_name)
         key = job_name[len(PREFIX):]
         statuses.append(SourceStatus(key, label_for(key), last_ok, last_fail, detail, failing_since))
     return sorted(statuses, key=lambda s: (s.ok, s.label))

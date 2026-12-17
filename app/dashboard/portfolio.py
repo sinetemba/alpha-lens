@@ -257,27 +257,34 @@ def show_portfolio(db: Session):
                     cents_converted = bool(near and purchase_price > near * CENTS_CONVERSION_RATIO)
                     if cents_converted:
                         purchase_price = purchase_price / 100
-                    saved = _add_holding(db, portfolio.id, symbol, quantity, purchase_price, purchase_date)
-                    if saved is None:
-                        st.warning(f"{symbol} is excluded from portfolio tracking - not added.")
+                    try:
+                        saved = _add_holding(db, portfolio.id, symbol, quantity, purchase_price, purchase_date)
+                    except IntegrityError:
+                        st.warning(
+                            f"{symbol} couldn't be saved - another update wrote "
+                            "a conflicting row. Try adding it again."
+                        )
                     else:
-                        # Flash the result post-rerun: st.rerun() discards messages
-                        # rendered in this run.
-                        if saved == 0:
-                            st.session_state["portfolio_add_flash"] = (
-                                "warning",
-                                f"Added {symbol}, but no price history could be fetched - "
-                                "double-check that the ticker is correct.",
-                            )
+                        if saved is None:
+                            st.warning(f"{symbol} is excluded from portfolio tracking - not added.")
                         else:
-                            message = f"Added {quantity} shares of {symbol} to portfolio!"
-                            if cents_converted:
-                                message += (
-                                    f" Entered price looked like cents - "
-                                    f"stored as R {purchase_price:,.2f}."
+                            # Flash the result post-rerun: st.rerun() discards messages
+                            # rendered in this run.
+                            if saved == 0:
+                                st.session_state["portfolio_add_flash"] = (
+                                    "warning",
+                                    f"Added {symbol}, but no price history could be fetched - "
+                                    "double-check that the ticker is correct.",
                                 )
-                            st.session_state["portfolio_add_flash"] = ("success", message)
-                        st.rerun()
+                            else:
+                                message = f"Added {quantity} shares of {symbol} to portfolio!"
+                                if cents_converted:
+                                    message += (
+                                        f" Entered price looked like cents - "
+                                        f"stored as R {purchase_price:,.2f}."
+                                    )
+                                st.session_state["portfolio_add_flash"] = ("success", message)
+                            st.rerun()
             else:
                 st.error("Please fill in all required fields.")
 
@@ -1192,7 +1199,9 @@ def _add_holding(db: Session, portfolio_id: int, symbol: str, quantity: float, p
     """Add a holding to the portfolio.
 
     Returns the number of price points backfilled, or None when the symbol is
-    excluded and nothing was added.
+    excluded and nothing was added. A concurrent-write race propagates
+    IntegrityError (after rollback) - the caller must not report it as
+    "excluded".
     """
     if symbol in EXCLUDED_PORTFOLIO_SYMBOLS:
         return None
@@ -1242,10 +1251,11 @@ def _add_holding(db: Session, portfolio_id: int, symbol: str, quantity: float, p
         db.commit()
     except IntegrityError:
         # A concurrent writer created a conflicting row between our checks
-        # and the commit - treat as "not added" rather than crashing.
+        # and the commit - let the caller say "try again": returning None
+        # here reported it as an excluded symbol, which is just wrong.
         db.rollback()
         logger.warning(f"{symbol} holding insert hit a concurrent write")
-        return None
+        raise
 
     # Backfill historical prices and technical indicators for the newly added stock
     saved = 0

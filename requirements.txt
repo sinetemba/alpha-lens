@@ -14,6 +14,10 @@ numpy==2.1.3
 
 # Database
 sqlalchemy==2.0.35
+# psycopg2-binary bundles its own libpq - its own docs advise against it for
+# production, but it's pinned, tested and works for this single-user
+# always-on app. psycopg[binary] v3 is the recommended upgrade path; it
+# needs DATABASE_URL as postgresql+psycopg:// and a retest of the PG paths.
 psycopg2-binary==2.9.13
 
 # Scheduler
@@ -27,6 +31,10 @@ feedparser==6.0.11
 
 # Finance APIs
 yfinance==1.5.1
+# Only client.login() is dead (retired {platform}/Account/SignIn) - the OIDC
+# login is reimplemented in EasyEquitiesCollector._platform_login on
+# client.session, but the package still provides accounts.list()/holdings(),
+# _switch_account and the amount parsers the collector relies on. Keeping it.
 easy-equities-client==1.2.0
 
 # Notifications

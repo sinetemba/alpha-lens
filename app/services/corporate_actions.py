@@ -27,7 +27,7 @@ def apply_recent_splits(db: Session, symbols: list, since: date) -> list:
     from app.services.transactions import SPLIT, record_transaction
 
     collector = YFinanceCollector()
-    applied = []
+    applied = set()
     for symbol in symbols:
         if symbol in EXCLUDED_PORTFOLIO_SYMBOLS:
             continue
@@ -50,7 +50,10 @@ def apply_recent_splits(db: Session, symbols: list, since: date) -> list:
                 factor = float(ratio)
             except (AttributeError, TypeError, ValueError):
                 continue
-            if factor <= 0 or ex_ts.date() <= since:
+            if factor <= 0 or ex_ts.date() < since:
+                # A split dated exactly `since` is inside the window - the
+                # logged split transaction dedups it, so including it is
+                # free and a missed run can't strand it past the window.
                 continue
             already = db.query(PortfolioTransaction).filter(
                 PortfolioTransaction.symbol == symbol,
@@ -82,7 +85,7 @@ def apply_recent_splits(db: Session, symbols: list, since: date) -> list:
                     f"Applied {factor:g}:1 split to {symbol} "
                     f"({holding.account_type}): {old_qty:g} -> {holding.quantity:g} shares"
                 )
-            applied.append(symbol)
+            applied.add(symbol)
 
     if applied:
         db.commit()
@@ -97,6 +100,8 @@ def apply_recent_splits(db: Session, symbols: list, since: date) -> list:
                     "realized P&L before the split stay on the old basis."
                 ),
             )
+            db.commit()
         except Exception as e:
+            db.rollback()
             logger.warning(f"Could not record split notification: {e}")
-    return applied
+    return sorted(applied)

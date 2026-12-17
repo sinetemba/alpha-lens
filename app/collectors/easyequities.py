@@ -240,9 +240,16 @@ class EasyEquitiesCollector:
                     for el in page.select(
                         ".validation-summary-errors li, [data-valmsg-for]")
                     if el.get_text(strip=True)]
-            raise AuthError(
-                "EasyEquities login rejected: "
-                + ("; ".join(msgs) or "invalid credentials"))
+            joined = "; ".join(msgs) or "invalid credentials"
+            # The lock message can surface here instead of in the pre-check:
+            # once a passkey is registered on the account CheckUsername
+            # stops reporting accountLocked (it serves WebAuthn options) but
+            # the password POST is still rejected - classify it as locked,
+            # not bad credentials. Seen 2026-12-17.
+            if "unable to authenticate" in joined.lower():
+                self.account_locked = True
+                raise AccountLockedError(f"EasyEquities login rejected: {joined}")
+            raise AuthError(f"EasyEquities login rejected: {joined}")
         if resp.status_code not in (301, 302, 303, 307):
             raise Exception(
                 f"EasyEquities login: unexpected HTTP {resp.status_code}")

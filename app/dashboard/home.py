@@ -407,24 +407,21 @@ def _get_latest_and_previous_prices(
     return get_latest_and_previous_prices(db, symbols)
 
 
-_MOVERS_ERROR: dict = {}
-
-
 @st.cache_data(ttl=60, show_spinner=False, hash_funcs={Session: lambda db: id(db.bind)})
-def _get_daily_movers(db: Session, limit: int = 10) -> Optional[tuple[list, list]]:
-    """Return the top daily winners and losers from Moneyweb, or None on failure.
-
-    A failure is cached for the same 60s, and the reason is kept in
-    _MOVERS_ERROR for the warning.
-    """
+def _get_daily_movers(
+    db: Session, limit: int = 10
+) -> tuple[Optional[tuple[list, list]], Optional[str]]:
+    """Return ((winners, losers), error_detail) - error_detail is set when the
+    Moneyweb fetch failed (movers then None). Both live in the cached tuple so
+    the failure text always describes THIS cached result - a module-global
+    side channel could show another session's (or a later run's) error."""
     from app.services.source_health import record_source
     collector = MoneywebCollector()
     result = collector.get_winners_and_losers()
     record_source(db, "moneyweb_movers", result is not None, collector.last_error)
 
     if result is None:
-        _MOVERS_ERROR["detail"] = collector.last_error
-        return None
+        return None, collector.last_error
 
     winners, losers = result
 
@@ -444,7 +441,7 @@ def _get_daily_movers(db: Session, limit: int = 10) -> Optional[tuple[list, list
             "Change": m["Change"],
         } for m in movers[:limit]]
 
-    return _mover_rows(winners), _mover_rows(losers)
+    return (_mover_rows(winners), _mover_rows(losers)), None
 
 
 def _movers_failure_text(detail: Optional[str]) -> str:
@@ -489,13 +486,13 @@ def _tracked_movers(db: Session, limit: int = 10) -> tuple[list, list]:
 
 def _render_top_movers(db: Session):
     """Render the top 10 winners and losers of the day side by side."""
-    movers = _get_daily_movers(db)
+    movers, mover_error = _get_daily_movers(db)
     fallback = movers is None
 
     if fallback:
         movers = _tracked_movers(db)
         st.warning(
-            _movers_failure_text(_MOVERS_ERROR.get("detail"))
+            _movers_failure_text(mover_error)
             + " Showing the biggest moves among **your tracked shares** (watchlist + "
               "holdings) from stored prices instead - not the whole JSE."
         )

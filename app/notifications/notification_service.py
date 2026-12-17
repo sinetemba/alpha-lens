@@ -17,11 +17,17 @@ import json
 from urllib.parse import quote
 
 import apprise
+import threading
 
 
 # Failed sends are retried on each run until this cap, then left in the table
 # (still visible to a future notifications page) but no longer re-sent.
 MAX_SEND_ATTEMPTS = 5
+
+# Per-notification send deadline - a hung SMTP socket (smtplib's default
+# timeout is None) used to be able to block send_pending_notifications, and
+# with it the whole price+news run, forever.
+NOTIFY_TIMEOUT_SECONDS = 30
 
 # Identical alerts (same type/title/symbol) within this window reuse the
 # existing row - a persistent condition like a price parked above target must
@@ -100,6 +106,28 @@ class NotificationService:
             ),
         }
 
+    def _call_apprise(self, **kwargs):
+        """appr.notify with a deadline - a hung SMTP socket/webhook must not
+        stall the whole job (smtplib's default timeout is None). The worker
+        is a daemon thread: a truly hung send stays stuck in the background
+        without blocking the run or process exit."""
+        outcome = {}
+
+        def _run():
+            try:
+                outcome["ok"] = self.appr.notify(**kwargs)
+            except Exception as e:
+                outcome["error"] = e
+
+        worker = threading.Thread(target=_run, daemon=True)
+        worker.start()
+        worker.join(NOTIFY_TIMEOUT_SECONDS)
+        if worker.is_alive():
+            return "timeout"
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome.get("ok", False)
+
     def send_test(self, channel: Optional[str] = None) -> tuple[bool, str]:
         """Send a test message without creating a Notification row."""
         if not self.enabled:
@@ -107,11 +135,13 @@ class NotificationService:
         if not any(self.channel_status().values()):
             return False, "No delivery channel is configured in .env."
         try:
-            ok = self.appr.notify(
+            ok = self._call_apprise(
                 title="AlphaLens test notification",
                 body="If you can read this, alert delivery works.",
                 tag=channel or apprise.common.MATCH_ALL_TAG,
             )
+            if ok == "timeout":
+                return False, f"Sending timed out after {NOTIFY_TIMEOUT_SECONDS}s - check the channel."
         except Exception as e:
             # Class name only - Apprise exceptions can echo the asset URL,
             # which carries webhook/bot tokens or the mailto password.
@@ -134,6 +164,11 @@ class NotificationService:
         Identical alerts (same type, title and symbol) raised within
         ALERT_DEDUP_WINDOW return the existing row instead of inserting a
         duplicate on every update run.
+
+        Flush-only: the row joins the caller's transaction - it does NOT
+        commit, so it can never persist unrelated pending work early.
+        Callers that need a notification durable on a failure path commit
+        explicitly after calling this.
         """
         if self._recent_by_key is None:
             cutoff = _utcnow_naive() - ALERT_DEDUP_WINDOW
@@ -162,7 +197,11 @@ class NotificationService:
         )
 
         self.db.add(notification)
-        self.db.commit()
+        # Flush, don't commit: the row joins the caller's transaction - a
+        # mid-transaction commit here used to persist whatever else the
+        # caller had pending (e.g. a half-synced portfolio). Callers that
+        # need the notification durable on a failure path commit explicitly.
+        self.db.flush()
         self._recent_by_key[key] = notification
         if self._alert_latest_by_title is not None:
             # A freshly-raised alert must count for later same-title checks
@@ -184,19 +223,17 @@ class NotificationService:
                 body = f"[{notification.stock_symbol}] {body}"
 
             # Send notification
+            kwargs = {"title": notification.title, "body": body}
             if channel:
                 # Send to specific channel
-                success = self.appr.notify(
-                    title=notification.title,
-                    body=body,
-                    tag=channel
+                kwargs["tag"] = channel
+            success = self._call_apprise(**kwargs)
+            if success == "timeout":
+                logger.error(
+                    f"Timed out ({NOTIFY_TIMEOUT_SECONDS}s) sending "
+                    f"notification: {notification.title}"
                 )
-            else:
-                # Send to all configured channels
-                success = self.appr.notify(
-                    title=notification.title,
-                    body=body
-                )
+                success = False
 
             if success:
                 notification.is_sent = True
@@ -392,24 +429,33 @@ class NotificationService:
             return
         symbols = {i.symbol for i in items}
         cutoff = _utcnow_naive() - ALERT_DEDUP_WINDOW
+        # Scan every recent article, not just stock_symbol-matched ones: a
+        # headline naming two shares stores only one symbol, so a filter on
+        # the column would silently drop the other's subscribers.
         articles = self.db.query(NewsArticle).filter(
-            NewsArticle.stock_symbol.in_(symbols),
             NewsArticle.created_at >= cutoff,
-        ).order_by(NewsArticle.created_at.desc()).limit(100).all()
+        ).order_by(NewsArticle.created_at.desc()).limit(500).all()
 
+        from app.scrapers.news import match_symbols
         for article in articles:
             headline = (article.title or "").strip()
             if not headline:
                 continue
-            self.create_notification(
-                notification_type="news",
-                title=headline[:490],
-                message=(
-                    f"{article.source}: {(article.summary or '').strip() or article.url}"
-                )[:2000],
-                stock_symbol=article.stock_symbol,
-                metadata={"url": article.url, "source": article.source},
-            )
+            mentioned = match_symbols(headline, symbols)
+            if article.stock_symbol in symbols:
+                mentioned.add(article.stock_symbol)
+            # One alert per subscribed symbol named - the dedup key includes
+            # stock_symbol, so each share's subscriber is told exactly once.
+            for symbol in mentioned:
+                self.create_notification(
+                    notification_type="news",
+                    title=headline[:490],
+                    message=(
+                        f"{article.source}: {(article.summary or '').strip() or article.url}"
+                    )[:2000],
+                    stock_symbol=symbol,
+                    metadata={"url": article.url, "source": article.source},
+                )
 
     def send_pending_notifications(self):
         """Send pending notifications, newest first, within the last day only.

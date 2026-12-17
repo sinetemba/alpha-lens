@@ -79,12 +79,13 @@ def _ee_reconcile_units(
         + (" - stored series looks 100x off" if unit_mismatch else "")
     )
     if unit_mismatch:
-        # Notified after the sync commits (create_notification commits).
+        # Notified after the sync commits (_notify_unit_conflicts).
         ee_holding["unit_conflict"] = (price, stored_close, ratio)
 
 
 def _notify_unit_conflicts(db: Session, holdings) -> None:
     """System notification per holding _ee_reconcile_units flagged ~100x off."""
+    notified = False
     for ee_holding in holdings:
         conflict = ee_holding.get("unit_conflict")
         if not conflict:
@@ -104,8 +105,16 @@ def _notify_unit_conflicts(db: Session, holdings) -> None:
                 ),
                 stock_symbol=symbol,
             )
+            notified = True
         except Exception as e:
             logger.warning(f"Could not record unit-conflict notification for {symbol}: {e}")
+    if notified:
+        # create_notification only flushes - this helper runs on a clean
+        # session after the sync's commit, so the commit is notification-only.
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
 
 
 def _convert_usd_holding(ee_holding: dict, usd_zar: float) -> None:
@@ -453,7 +462,9 @@ def sync_portfolio_from_easyequities(
                         f"delisted) and removed from the portfolio: {', '.join(sorted(removed))}"
                     ),
                 )
+                db.commit()
             except Exception as e:
+                db.rollback()
                 logger.warning(f"Could not record holding-removal notification: {e}")
 
     return len(aggregated_holdings), ee_holdings
@@ -536,7 +547,11 @@ def _notify_account_locked(db: Session) -> None:
                 "own once the account is unlocked."
             ),
         )
+        # create_notification only flushes - persist it (and the pending
+        # source-health row) now, since the failed sync commits nothing.
+        db.commit()
     except Exception as e:
+        db.rollback()
         logger.warning(f"Could not record account-locked notification: {e}")
 
 
@@ -567,5 +582,9 @@ def _notify_silent_accounts(db: Session, portfolio_id: int, accounts: set) -> No
                 "them on the Portfolio page; if not, the next sync will confirm them."
             ),
         )
+        # create_notification only flushes - this runs between sync commits on
+        # an otherwise-clean session, so the commit is notification-only.
+        db.commit()
     except Exception as e:
+        db.rollback()
         logger.warning(f"Could not record empty-account notification: {e}")

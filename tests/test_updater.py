@@ -10,6 +10,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.config.settings import settings
 from app.models import Base
+from app.models.notification import Notification
 from app.models.portfolio import Portfolio, PortfolioHolding
 from app.models.stock import Stock, StockPrice
 from app.models.updater_run import UpdaterRun
@@ -131,6 +132,22 @@ def test_long_unpriced_symbol_is_deactivated(db):
 
     db.refresh(stock)
     assert stock.is_active is False
+
+
+def test_deactivation_leaves_a_system_notification(db):
+    """A symbol going silent must not only freeze its prices - the user gets
+    told it was deactivated and why."""
+    stock = _stock(db, "KBO")
+    db.add(StockPrice(
+        stock_id=stock.id, symbol="KBO", close_price=1.0,
+        timestamp=_utcnow() - timedelta(days=60),
+    ))
+    db.commit()
+
+    _maybe_deactivate_dead_symbol(db, "KBO")
+
+    note = db.query(Notification).filter_by(stock_symbol="KBO").one()
+    assert "Stopped tracking KBO" in note.title
 
 
 def test_estimate_api_calls_counts_credits_per_symbol(monkeypatch):

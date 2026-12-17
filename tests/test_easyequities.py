@@ -196,6 +196,33 @@ def test_login_locked_account_fails_without_password_post():
     assert password_posted == []
 
 
+def test_platform_login_flags_locked_post_response():
+    """Once a passkey is registered, CheckUsername serves WebAuthn options
+    (no accountLocked) but the password POST still returns the lock text -
+    it must classify as locked, not bad creds. Seen live 2026-12-17."""
+    collector = EasyEquitiesCollector()
+
+    class LockedPostSession(_FakeSession):
+        def post(self, url, **kwargs):
+            if "CheckUsername" in url:
+                return _FakeResponse(
+                    200, url=url, json_payload={"hasPasskey": True, "options": {}}
+                )
+            return _FakeResponse(
+                200, url=url,
+                text=(
+                    '<div class="validation-summary-errors"><ul>'
+                    "<li>Unable to authenticate. Please check your email or "
+                    "try again later</li></ul></div>"
+                ),
+            )
+
+    session = LockedPostSession(None)
+    with pytest.raises(AccountLockedError):
+        collector._platform_login(_fake_client(session))
+    assert collector.account_locked is True
+
+
 def test_login_success_clears_account_locked():
     collector = EasyEquitiesCollector()
     collector.account_locked = True

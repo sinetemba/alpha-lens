@@ -206,6 +206,23 @@ def test_news_alert_dedupes_repeat_checks(db_session, monkeypatch):
     assert db_session.query(Notification).filter_by(type="news").count() == 1
 
 
+def test_news_alert_fires_for_each_watchlisted_symbol(db_session, monkeypatch):
+    """A headline naming two subscribed shares alerts for both - the
+    article's single stored stock_symbol used to silence the other."""
+    _seed_stock_and_watchlist(db_session, notify_news=True)  # NPN
+    _seed_stock_and_watchlist(db_session, symbol="SOL", notify_news=True)
+    _seed_article(db_session, symbol="NPN", title="NPN and SOL both rally")
+
+    service = _service(db_session, monkeypatch)
+    service.check_news_alerts()
+
+    alerted = {
+        n.stock_symbol
+        for n in db_session.query(Notification).filter_by(type="news").all()
+    }
+    assert alerted == {"NPN", "SOL"}
+
+
 def test_macd_bullish_crossover_alert(db_session, monkeypatch):
     _seed_stock_and_watchlist(db_session)
     stock_id = db_session.query(Stock).filter_by(symbol="NPN").first().id
@@ -237,6 +254,50 @@ def test_macd_bullish_crossover_alert(db_session, monkeypatch):
     note = db_session.query(Notification).filter_by(stock_symbol="NPN").first()
     assert note is not None
     assert "MACD Bullish Crossover" in note.title
+
+
+def test_create_notification_joins_the_callers_transaction(db_session, monkeypatch):
+    """create_notification used to db.commit(), persisting whatever else the
+    caller had pending (a half-synced portfolio). It now joins the caller's
+    transaction - nothing is durable until the caller commits."""
+    service = _service(db_session, monkeypatch)
+    db_session.add(Stock(symbol="PND", name="pending work"))
+    service.create_notification("system", "T", "body")
+
+    db_session.rollback()
+
+    assert db_session.query(Notification).count() == 0
+    assert db_session.query(Stock).filter_by(symbol="PND").count() == 0
+
+
+def test_send_notification_times_out_on_a_hung_send(db_session, monkeypatch):
+    """A hung SMTP socket/webhook must not stall the whole run."""
+    import time
+    import app.notifications.notification_service as svc_mod
+
+    service = _service(db_session, monkeypatch)
+    service.appr = SimpleNamespace(notify=lambda **kw: time.sleep(60))
+    monkeypatch.setattr(svc_mod, "NOTIFY_TIMEOUT_SECONDS", 0.05)
+    note = service.create_notification("system", "T", "body")
+    db_session.commit()
+
+    assert service.send_notification(note) is False
+    assert note.attempts == 1
+
+
+def test_send_test_times_out_on_a_hung_send(db_session, monkeypatch):
+    import time
+    import app.notifications.notification_service as svc_mod
+
+    service = _service(db_session, monkeypatch)
+    service.appr = SimpleNamespace(notify=lambda **kw: time.sleep(60))
+    monkeypatch.setattr(svc_mod, "NOTIFY_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(
+        NotificationService, "channel_status", staticmethod(lambda: {"ntfy": True}))
+
+    ok, msg = service.send_test()
+
+    assert ok is False and "timed out" in msg
 
 
 def test_disabled_delivery_marks_notifications_in_app(db_session, monkeypatch):

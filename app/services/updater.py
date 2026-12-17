@@ -320,6 +320,25 @@ def _maybe_deactivate_dead_symbol(db: Session, symbol: str) -> None:
         f"Deactivated {symbol}: {reason} (>{STALE_SYMBOL_MAX_AGE.days}d) - "
         "likely delisted, suspended or an invalid ticker"
     )
+    # A held/watchlisted symbol freezing silently otherwise only shows up as
+    # stale prices - tell the user what happened and what to do.
+    try:
+        from app.notifications.notification_service import NotificationService
+        NotificationService(db).create_notification(
+            notification_type="system",
+            title=f"Stopped tracking {symbol}",
+            message=(
+                f"{symbol} was deactivated: {reason} (>"
+                f"{STALE_SYMBOL_MAX_AGE.days}d) - likely delisted, suspended or "
+                "an invalid ticker. Holdings keep their last EasyEquities-synced "
+                "values; if the ticker changed, re-add it under its new symbol."
+            ),
+            stock_symbol=symbol,
+        )
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"Could not record deactivation notification for {symbol}: {e}")
 
 
 def _estimate_api_calls(symbols: list, include_historical: bool = False) -> int:
