@@ -83,6 +83,21 @@ def test_rss_results_are_tracked_per_feed(monkeypatch):
     assert rss_key("https://bad.example/rss") == "rss:bad.example"
 
 
+def test_empty_feed_is_a_failure_not_success(monkeypatch):
+    """HTTP 200 + valid XML + zero entries is a moved/broken endpoint - it
+    must not record a healthy heartbeat."""
+    scraper = RSSScraper()
+
+    class _Resp:
+        content = b"<?xml version='1.0'?><rss version='2.0'><channel><title>T</title></channel></rss>"
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr("app.scrapers.rss.requests.get", lambda url, timeout: _Resp())
+    assert scraper.fetch_feed("https://empty.example/rss") is None
+    assert scraper._last_error == "0 entries parsed"
+
+
 def test_futures_refresh_records_its_outcome(db_session):
     from app.services.commodity_futures import refresh_futures
     refresh_futures(db_session, SimpleNamespace(get_futures_closes=lambda tickers, period: None))

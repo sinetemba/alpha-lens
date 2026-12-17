@@ -29,14 +29,15 @@ def _stub_collector(monkeypatch, splits):
     )
 
 
-def _holding(db_session, symbol="NPN", quantity=100.0, price=10.0, current=12.0):
+def _holding(db_session, symbol="NPN", quantity=100.0, price=10.0, current=12.0,
+             account_type="Manual"):
     portfolio = Portfolio(name="P")
     stock = Stock(symbol=symbol, name=symbol)
     db_session.add_all([portfolio, stock])
     db_session.flush()
     holding = PortfolioHolding(
         portfolio_id=portfolio.id, stock_id=stock.id, symbol=symbol,
-        account_type="ZAR", quantity=quantity, purchase_price=price,
+        account_type=account_type, quantity=quantity, purchase_price=price,
         purchase_date=datetime(2026, 1, 1),
         current_price=current, current_value=quantity * current,
     )
@@ -125,6 +126,38 @@ def test_future_dated_split_is_not_applied_early(db_session, monkeypatch):
     db_session.refresh(holding)
     assert holding.quantity == pytest.approx(100.0)
     assert db_session.query(PortfolioTransaction).count() == 0
+
+
+def test_ee_synced_holding_is_not_rescaled(db_session, monkeypatch):
+    """EE accounts report the post-split count themselves and reconcile on
+    the next sync - rescaling them here would double-apply and make that
+    sync log a fabricated sale + realized gain."""
+    holding = _holding(db_session, account_type="ZAR")  # an EE account type
+    _stub_collector(monkeypatch, _splits(("2026-12-10", 2.0)))
+
+    assert apply_recent_splits(db_session, ["NPN"], since=date(2026, 12, 1)) == []
+    db_session.refresh(holding)
+    assert holding.quantity == pytest.approx(100.0)
+    assert db_session.query(PortfolioTransaction).count() == 0
+
+
+def test_mixed_accounts_rescale_manual_only(db_session, monkeypatch):
+    """Same symbol in a Manual row and an EE row: only Manual is rescaled."""
+    manual = _holding(db_session, account_type="Manual")
+    ee = PortfolioHolding(
+        portfolio_id=manual.portfolio_id, stock_id=manual.stock_id,
+        symbol="NPN", account_type="TFSA", quantity=100.0,
+        purchase_price=10.0, purchase_date=datetime(2026, 1, 1),
+    )
+    db_session.add(ee)
+    db_session.commit()
+    _stub_collector(monkeypatch, _splits(("2026-12-10", 2.0)))
+
+    assert apply_recent_splits(db_session, ["NPN"], since=date(2026, 12, 1)) == ["NPN"]
+    db_session.refresh(manual)
+    db_session.refresh(ee)
+    assert manual.quantity == pytest.approx(200.0)
+    assert ee.quantity == pytest.approx(100.0)
 
 
 def test_symbol_without_holdings_is_skipped(db_session, monkeypatch):

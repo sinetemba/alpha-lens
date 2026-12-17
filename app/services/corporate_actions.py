@@ -1,12 +1,15 @@
 """Corporate actions: rescale portfolio holdings when a stock splits.
 
 A split changes a holding's quantity and per-share cost basis, not its
-value. EasyEquities-synced accounts would self-heal on the next sync (EE
-reports the new share count - but it would be logged as a fake "top-up
-buy"); Manual holdings would stay wrong by the split factor forever. The
-updater applies Yahoo's split events to every holding directly, and the
-logged ``split`` transaction doubles as the idempotence key so a weekly
-window overlap can't double-apply.
+value. Only ``account_type == "Manual"`` holdings are rescaled here:
+EasyEquities-synced accounts already report the post-split share count,
+and reconciliation updates them on the next sync (logged as a top-up
+buy). Rescaling an EE account here would double-apply - the next sync
+then sees stored quantity > EE's count and books a fabricated sale with
+a fabricated realized gain. Manual holdings would stay wrong by the
+split factor forever, so the updater applies Yahoo's split events to
+them directly, and the logged ``split`` transaction doubles as the
+idempotence key so a weekly window overlap can't double-apply.
 """
 from datetime import date
 
@@ -66,7 +69,13 @@ def apply_recent_splits(db: Session, symbols: list, since: date) -> list:
             if already:
                 continue
 
+            rescaled = False
             for holding in holdings:
+                if holding.account_type != "Manual":
+                    # EE reports the post-split count and the next sync
+                    # reconciles it - rescaling here too would double-apply
+                    # and make that sync log a fabricated sale + gain.
+                    continue
                 old_qty = holding.quantity or 0.0
                 holding.quantity = old_qty * factor
                 if holding.purchase_price:
@@ -84,11 +93,13 @@ def apply_recent_splits(db: Session, symbols: list, since: date) -> list:
                     transaction_type=SPLIT, quantity=holding.quantity - old_qty,
                     price=0.0, source="corporate_action", transacted_at=ex_ts,
                 )
+                rescaled = True
                 logger.warning(
                     f"Applied {factor:g}:1 split to {symbol} "
                     f"({holding.account_type}): {old_qty:g} -> {holding.quantity:g} shares"
                 )
-            applied.add(symbol)
+            if rescaled:
+                applied.add(symbol)
 
     if applied:
         db.commit()

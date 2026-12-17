@@ -134,7 +134,10 @@ class InterProcessJobLock:
 
     @property
     def held(self) -> bool:
-        return self._owner is not None
+        # Under _mutex like every other _owner access - a torn read in
+        # acquire()'s finally could free the gate while held.
+        with self._mutex:
+            return self._owner is not None
 
 
 # The process-wide instance. Tests point it at a temp file (conftest).

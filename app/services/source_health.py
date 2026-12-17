@@ -59,6 +59,11 @@ def record_source(db: Session, key: str, ok: bool, detail: Optional[str] = None)
     """Write one heartbeat for a source. Commits; call after the caller's
     own commit. Never raises."""
     try:
+        if detail:
+            # Persisted detail bypasses the log-sink redactor - it is
+            # rendered on the Settings page, so strip secrets here too.
+            from app.utils.logging_setup import redact_secrets, secret_values
+            detail = redact_secrets(str(detail), secret_values())
         db.add(UpdaterRun(
             job_name=f"{PREFIX}{key}"[:50], success=ok,
             detail=(detail or None) and str(detail)[:500],

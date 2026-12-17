@@ -3,7 +3,7 @@ import time
 from sqlalchemy import func, case
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, load_only
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from app.config.settings import settings
 from app.models.base import utcnow_naive
@@ -1666,4 +1666,88 @@ class DataService:
             except Exception as e:
                 logger.error(f"Error parsing historical data point: {e}")
 
+        self._adjust_td_records_to_close_convention(symbol, records)
         return self._bulk_save_stock_prices(symbol, records, source="twelve_data")
+
+    def _adjust_td_records_to_close_convention(self, symbol: str, records: List[Dict]) -> None:
+        """Rescale raw Twelve Data bars onto the stored adjusted-close basis.
+
+        The stored convention is Yahoo's backward-adjusted close; TD serves
+        raw closes. Unadjusted, every ex-date writes a phantom drop of
+        dividend size into close_price and the indicators it feeds. The
+        standard backward adjustment multiplies each bar before an ex-date
+        by (1 - dividend / pre-ex close); factors compound across dividends.
+        Best-effort: missing/incomplete dividend history just leaves the
+        bars raw (no worse than before).
+        """
+        if not records:
+            return
+        try:
+            dividends = [
+                (d.ex_dividend_date.date(), float(d.amount))
+                for d in self.db.query(
+                    Dividend.ex_dividend_date, Dividend.amount
+                ).filter(
+                    Dividend.symbol == symbol,
+                    Dividend.ex_dividend_date.isnot(None),
+                    Dividend.amount.isnot(None),
+                    Dividend.amount > 0,
+                ).all()
+                if d.ex_dividend_date and d.amount
+            ]
+            if not dividends:
+                return
+            dividends.sort()
+
+            bars = sorted(
+                (r["timestamp"].date(), self._to_float(r.get("close")))
+                for r in records if r.get("timestamp")
+            )
+            bars = [(d, c) for d, c in bars if c and c > 0]
+            if not bars:
+                return
+
+            # Backward adjustment only applies to ex-dates already past -
+            # an announced future dividend has not moved the price yet.
+            last_bar = bars[-1][0]
+            dividends = [(ex, amt) for ex, amt in dividends if ex <= last_bar]
+            if not dividends:
+                return
+
+            def _pre_ex_close(ex: date) -> Optional[float]:
+                prior = [c for d, c in bars if d < ex]
+                if prior:
+                    return prior[-1]
+                stored = self.db.query(StockPrice.close_price).filter(
+                    StockPrice.symbol == symbol,
+                    StockPrice.timestamp < datetime.combine(ex, datetime.min.time()),
+                ).order_by(StockPrice.timestamp.desc()).first()
+                return stored.close_price if stored else None
+
+            factors: list[tuple[date, float]] = []
+            for ex, amount in dividends:
+                close = _pre_ex_close(ex)
+                # Stored amounts are Rand-normalised; skip dividends that
+                # have no price context or a clearly wrong unit (>half the
+                # share price is a cents/units issue, not a real yield).
+                if close and 0 < amount < close * 0.5:
+                    factors.append((ex, 1.0 - amount / close))
+            if not factors:
+                return
+
+            for record in records:
+                day = record["timestamp"].date()
+                factor = 1.0
+                for ex, f in factors:
+                    if day < ex:
+                        factor *= f
+                if factor != 1.0:
+                    self._rescale_record(record, factor)
+            logger.debug(
+                f"{symbol}: adjusted {len(records)} TD bar(s) onto the "
+                f"adjusted-close basis ({len(factors)} dividend factor(s))"
+            )
+        except Exception as e:
+            # Raw bars are the status quo - a failed adjustment must not
+            # block the save.
+            logger.warning(f"TD close adjustment skipped for {symbol}: {e}")

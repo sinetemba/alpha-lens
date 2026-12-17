@@ -166,11 +166,29 @@ def _prune(keep: int) -> int:
 last_backup_verified: Optional[bool] = None
 
 
+def _cleanup_stray_partials(directory: Path, older_than_hours: float = 24) -> None:
+    """Remove .partial files left by a killed backup process.
+
+    A process killed mid-dump never runs the exception cleanup, and the
+    orphaned pg_dump child can keep writing after the parent exits - give
+    strays a grace window before deleting.
+    """
+    cutoff = datetime.now().timestamp() - older_than_hours * 3600
+    for stale in glob.glob(str(directory / f"{BACKUP_PREFIX}*.partial")):
+        try:
+            if Path(stale).stat().st_mtime < cutoff:
+                Path(stale).unlink()
+        except OSError:
+            pass
+
+
 def backup_database() -> Path:
     """Take a backup now and prune old ones. Returns the new file's path.
 
-    Raises on failure; a partial file is removed so it never counts as the
-    newest backup.
+    The dump writes to a ``.partial`` name that never matches the backup
+    listing and is renamed to the final name only after verification - so a
+    backup killed mid-write can neither count as the newest backup (which
+    would suppress real ones for a week) nor show as restorable.
     """
     global last_backup_verified
     last_backup_verified = None
@@ -186,27 +204,30 @@ def backup_database() -> Path:
         backup_fn = _backup_sqlite
     else:
         raise RuntimeError(f"Backups not supported for {url.get_backend_name()}")
+    partial = Path(str(target) + ".partial")
 
+    _cleanup_stray_partials(_backup_dir())
     try:
-        backup_fn(url, target)
+        backup_fn(url, partial)
     except Exception:
-        target.unlink(missing_ok=True)
+        partial.unlink(missing_ok=True)
         raise
-    if not target.exists() or target.stat().st_size == 0:
-        target.unlink(missing_ok=True)
+    if not partial.exists() or partial.stat().st_size == 0:
+        partial.unlink(missing_ok=True)
         raise RuntimeError("Backup produced an empty file")
 
     # A non-empty file is not enough - verify the archive actually parses
     # before counting it as a restorable backup.
     try:
         if url.get_backend_name() == "postgresql":
-            last_backup_verified = _verify_postgres(target)
+            last_backup_verified = _verify_postgres(partial)
         else:
-            _verify_sqlite(target)
+            _verify_sqlite(partial)
             last_backup_verified = True
     except Exception:
-        target.unlink(missing_ok=True)
+        partial.unlink(missing_ok=True)
         raise
+    os.replace(partial, target)
 
     removed = _prune(settings.backup_keep)
     logger.info(

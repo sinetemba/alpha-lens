@@ -470,3 +470,27 @@ def test_dividend_income_without_log_falls_back_to_current_quantity(db_session):
 
     income, _per_share = dividend_income_by_holding(db_session, [holding])[holding.id]
     assert income == pytest.approx(10.0)
+
+
+def test_dividend_income_ignores_foreign_currency_rows(db_session):
+    """A manually-entered USD dividend must not be summed raw into a Rand
+    income figure (a USD entry would inflate ~18x)."""
+    from app.models.dividend import Dividend
+    from app.services.portfolio_valuation import dividend_income_by_holding
+
+    stock = Stock(symbol="SBK", name="SBK")
+    db_session.add(stock)
+    db_session.flush()
+    portfolio = _add_portfolio(db_session)
+    holding = _add_holding(db_session, portfolio, stock, quantity=10, purchase_price=40.0)
+    db_session.add_all([
+        Dividend(stock_id=stock.id, symbol="SBK", amount=1.0, currency="ZAR",
+                 ex_dividend_date=datetime(2023, 3, 1)),
+        Dividend(stock_id=stock.id, symbol="SBK", amount=5.0, currency="USD",
+                 ex_dividend_date=datetime(2023, 6, 1)),
+    ])
+    db_session.commit()
+
+    income, per_share = dividend_income_by_holding(db_session, [holding])[holding.id]
+    assert income == pytest.approx(10.0)  # only the ZAR dividend
+    assert per_share == pytest.approx(1.0)

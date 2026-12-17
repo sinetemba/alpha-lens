@@ -6,6 +6,7 @@ from typing import Iterable, Optional
 from zoneinfo import ZoneInfo
 import pandas as pd
 import streamlit as st
+from loguru import logger
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.config.settings import settings
@@ -527,6 +528,13 @@ def render_updater_status_banner(db: Session) -> None:
 
     age = datetime.now(timezone.utc) - finished
     if age > UPDATER_STALE_AGE:
+        # No trading session has passed since the last run - nothing new
+        # could have been fetched, so the gap is expected (weekend/holiday),
+        # not a dead updater.
+        from app.utils.market_days import trading_sessions_between
+        run_day = _to_display_tz(finished).date()
+        if trading_sessions_between(run_day, _today()) == 0:
+            return
         hours = age.days * 24 + age.seconds // 3600
         st.warning(
             f"⚠️ Market data may be stale - the price updater last ran {hours}h ago "
@@ -563,8 +571,10 @@ def _clear_price_caches() -> None:
                 cached = getattr(module, name, None)
                 if cached is not None:
                     cached.clear()
-    except Exception:
-        pass
+    except Exception as e:
+        # Still best-effort, but a silent failure leaves "prices updated"
+        # flashing over stale numbers - leave a trail.
+        logger.debug(f"Could not clear price caches after refresh: {e}")
 
 
 def render_market_data_refresh_control(

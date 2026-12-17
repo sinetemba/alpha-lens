@@ -102,7 +102,10 @@ Edit `.env` and configure the following:
 - `DATABASE_URL`: SQLite database path (default: `sqlite:///./data/stock_analyzer.db`)
 
 **Optional:**
-- `EASYEQUITIES_USERNAME`/`EASYEQUITIES_PASSWORD`: live portfolio sync
+- `EASYEQUITIES_USERNAME`/`EASYEQUITIES_PASSWORD`: enable live portfolio sync. The app does not log in with the
+  password (EasyID passkey/2FA sign-in): run `python scripts\ee_manual_login.py` once (`pip install playwright` first),
+  sign in in the window it opens and leave it open until it prints "Signed in". It saves the session to
+  `data/ee_cookies.json`; re-run it when the Portfolio page says "EasyEquities sign-in required".
 - `MONEYWEB_USERNAME`/`MONEYWEB_PASSWORD`: top movers + Dividend Watch
 - `LUNO_API_KEY_ID`/`LUNO_API_SECRET`: crypto holdings (read-only key)
 - `GOLD_API_KEY`, `METALS_DEV_API_KEY`, `ALPHA_VANTAGE_API_KEY`: bullion/commodity prices

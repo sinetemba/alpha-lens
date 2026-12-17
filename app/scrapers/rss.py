@@ -36,6 +36,14 @@ class RSSScraper:
                 # the entries parsed fine, so this isn't worth a warning per run.
                 logger.debug(f"RSS feed {url} parsed with a recoverable error: {feed.bozo_exception}")
 
+            if not feed.entries:
+                # HTTP 200 + valid XML + zero entries is a moved/broken
+                # endpoint masquerading as a healthy feed - record it as a
+                # failure so source health doesn't show a silent gap.
+                logger.warning(f"RSS feed {url} returned 0 entries")
+                self._last_error = "0 entries parsed"
+                return None
+
             articles = []
             undated = []
             for entry in feed.entries:

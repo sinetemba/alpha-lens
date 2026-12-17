@@ -2,6 +2,97 @@
 
 Notable user-facing and architectural changes. Dates are Africa/Johannesburg.
 
+## 2026-12-18
+
+### Correctness / reliability (review round three)
+
+- **Splits no longer double-apply on EasyEquities accounts**: the weekly
+  split job rescaled EE-synced holdings even though EE already reports
+  the post-split count - the next sync then booked a fabricated sale and
+  realized gain. Only "Manual" account holdings are rescaled now.
+- **Backups can't leave a corrupt "newest" file**: a backup killed
+  mid-dump used to leave a truncated file that looked restorable and
+  suppressed real backups for a week. Dumps write to a `.partial` name
+  and are renamed only after verification; stray partials are cleaned up.
+- **Catch-ups no longer run all night/weekend**: staleness is measured
+  in missed JSE trading sessions, not wall-clock hours, and symbols dead
+  for more than 5 sessions don't drive retries. The "data may be stale"
+  banner likewise stays quiet over weekends and holidays.
+- **Secrets can't leak into the Settings page**: error details stored in
+  `updater_runs` (which the data-health section renders) are redacted
+  with the same rules as the log files.
+- **Logon refresh never waits**: it now skips instantly when another job
+  is running, instead of blocking up to 10 minutes in database init.
+- **Twelve Data history is dividend-adjusted** before storing so it
+  doesn't plant phantom drops in the adjusted-close series.
+- An empty EasyEquities holdings result or an RSS feed returning zero
+  entries now records as a source failure rather than a healthy fetch,
+  and manually-entered non-ZAR dividends no longer inflate Rand income.
+
+### EasyEquities sync works again
+
+- **EasyEquities redesigned its platform pages** and the
+  `easy-equities-client` scrapers stopped matching: listing accounts
+  failed outright ("My Investments" became "My investments") and, past
+  that, found no accounts or holdings. New parsers for the current pages
+  (`collectors/easyequities_pages.py`) read the account tiles, holding
+  rows and each holding's whole shares + fractional share rights; the
+  library is kept as a fallback for the old layout. A holding whose share
+  count can't be read fails the sync instead of being stored as 0 (which
+  would look like a sale), and a session bounced to the EasyID login is
+  reported as "sign-in required".
+- **"Funds to invest" showed the interest line**: "Total Interest on Free
+  Cash" (R74) was picked up instead of "Your Funds to Invest" (R671).
+  The exact label is now matched first and interest/fee/VAT lines are
+  never used.
+- **`scripts/ee_manual_login.py` saves the session reliably**: sign-in is
+  detected from the browser window itself (the old background check could
+  never see EasyEquities' sign-in complete, so it waited until the window
+  closed and saved nothing), and closing the window no longer crashes it.
+  Keep the window open until it prints "Signed in".
+
+## 2026-12-17
+
+### Correctness
+
+- **Share consolidations and splits are no longer rejected as bad data**:
+  ORN's 1-for-20 consolidation (9 Dec) left its price frozen at R0.22 for
+  two weeks because several bars on the new scale were never
+  cross-checked. Consistent new-scale bars confirmed by Yahoo's live price
+  are now accepted; the share's whole stored history is rebuilt on the new
+  scale and the split is applied to holdings (ORN: 9,251.74 -> 462.59
+  shares, cost R0.36 -> R7.28).
+- **SENS for your holdings were not being saved (23 Nov - 17 Dec)**: 183
+  undated rows from an early parser version were re-inserted every run,
+  and the resulting duplicate error discarded the whole batch. Duplicates
+  are now matched on the exact announcement link; the undated rows get
+  their date and headline filled in without alerting. The next daily run
+  alerts the announcements missed in that gap.
+
+### Reliability
+
+- **The weekly job catches up after sleep**: Sunday 02:00 was always
+  slept through, so news/notification pruning and the holdings split
+  check had not run in the 90 days of run history. It now runs when the
+  last success is over 8 days old; the split check looks back 30 days.
+- **Metals.dev prices refresh daily** in the 18:00 job instead of only
+  when the Commodities page is opened (they had been stale since 26 Nov).
+- **Startup no longer waits behind a running job** when the database
+  schema hasn't changed - the dashboard and updater both timed out on
+  "Database init failed" while the daily historical job held the lock.
+- **"Restart needed" notice**: the dashboard says when it or the updater
+  is running code older than what's on disk.
+
+### Usability
+
+- Home shows a **Data health** warning for sources failing 12h+ and held
+  shares whose price stopped updating, and a caption when share
+  quantities come from an EasyEquities sync older than 2 days.
+- Repeated notifications collapse into one row with a count; "Mark all N
+  as read" clears the group.
+- The updater logs one "No price from any source" line per run instead
+  of an error per symbol.
+
 ## 2026-11-23
 
 ### Correctness fixes (review round two)

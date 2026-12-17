@@ -81,3 +81,32 @@ def test_sqlite_backup_marks_verified(sqlite_db):
     """The run detail flags verification state; SQLite always verifies."""
     backup.backup_database()
     assert backup.last_backup_verified is True
+
+
+def test_stray_partial_does_not_count_as_a_backup(sqlite_db, tmp_path):
+    """A backup killed mid-write leaves a .partial file; it must neither be
+    listed as restorable nor suppress the next backup."""
+    backups_dir = tmp_path / "backups"
+    backups_dir.mkdir()
+    orphan = backups_dir / "alphalens_20260101_000000.db.partial"
+    orphan.write_bytes(b"truncated")
+    os.utime(orphan, None)  # fresh mtime: worst case - just orphaned now
+
+    assert backup.list_backups() == []
+    assert backup.backup_due() is True  # not masked as "recent backup"
+
+    backup.backup_database()
+    assert len(backup.list_backups()) == 1
+
+
+def test_failed_backup_leaves_no_partial(sqlite_db, monkeypatch, tmp_path):
+    """A failure during the copy removes the .partial file entirely."""
+    def _boom(url, target):
+        target.write_bytes(b"partial junk")
+        raise RuntimeError("simulated copy failure")
+
+    monkeypatch.setattr(backup, "_backup_sqlite", _boom)
+    with pytest.raises(RuntimeError):
+        backup.backup_database()
+    assert backup.list_backups() == []
+    assert list((tmp_path / "backups").glob("*.partial")) == []

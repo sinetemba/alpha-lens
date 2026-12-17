@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import threading
 import time
@@ -100,7 +101,9 @@ class TwelveDataCollector:
         """
         try:
             _QUOTA_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            tmp = _QUOTA_STATE_FILE.with_suffix(".tmp")
+            # PID-suffixed: two processes sharing one fixed .tmp name could
+            # truncate each other mid-write and leave corrupt JSON.
+            tmp = _QUOTA_STATE_FILE.with_suffix(f".{os.getpid()}.tmp")
             tmp.write_text(
                 json.dumps({
                     "date": str(datetime.now(timezone.utc).date()),

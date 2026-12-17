@@ -287,8 +287,15 @@ def sync_portfolio_from_easyequities(
     """
     from app.services.source_health import record_source
     ee_holdings = collector.get_all_holdings()
-    record_source(db, "easyequities", ee_holdings is not None,
-                  None if ee_holdings is not None else (getattr(collector, "last_error", None) or "fetch failed"))
+    # [] counts as a failure: the reconcile guard already refuses to delete
+    # on an empty fetch, and a scraper regression returning nothing must not
+    # record as a healthy sync.
+    record_source(
+        db, "easyequities", bool(ee_holdings),
+        None if ee_holdings else (
+            getattr(collector, "last_error", None)
+            or ("fetch failed" if ee_holdings is None else "empty holdings result")
+        ))
     if ee_holdings is None:
         if getattr(collector, "manual_login_required", False):
             _notify_manual_login_required(db)

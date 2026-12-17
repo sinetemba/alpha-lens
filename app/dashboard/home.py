@@ -506,7 +506,15 @@ def _get_daily_movers(
     from app.services.source_health import record_source
     collector = MoneywebCollector()
     result = collector.get_winners_and_losers()
-    record_source(db, "moneyweb_movers", result is not None, collector.last_error)
+    # record_source commits - on its OWN session, not the page-render one:
+    # committing `db` here would persist whatever uncommitted state the
+    # render happens to be holding. (Heartbeats only land on cache misses,
+    # but a hit means no fetch happened - nothing to record.)
+    heartbeat = SessionLocal()
+    try:
+        record_source(heartbeat, "moneyweb_movers", result is not None, collector.last_error)
+    finally:
+        heartbeat.close()
 
     if result is None:
         return None, collector.last_error

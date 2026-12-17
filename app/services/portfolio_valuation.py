@@ -50,9 +50,15 @@ def dividend_income_by_holding(db: Session, holdings: list) -> dict[int, tuple]:
     if not holdings:
         return {}
     dividends_by_symbol: dict[str, list] = {}
+    # ZAR only: a manually-entered dividend in another currency would be
+    # summed raw into Rand income (a USD entry inflates ~18x). The Dividend
+    # model defaults currency to ZAR, so provider rows are unaffected.
     for sym, amount, ex_date in db.query(
         Dividend.symbol, Dividend.amount, Dividend.ex_dividend_date
-    ).filter(Dividend.symbol.in_({h.symbol for h in holdings})).all():
+    ).filter(
+        Dividend.symbol.in_({h.symbol for h in holdings}),
+        Dividend.currency == "ZAR",
+    ).all():
         dividends_by_symbol.setdefault(sym, []).append((ex_date, amount or 0.0))
     if not dividends_by_symbol:
         return {}

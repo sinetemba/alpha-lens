@@ -23,6 +23,7 @@ import logging
 import threading
 import argparse
 from datetime import datetime, timedelta, timezone
+from datetime import time as dtime
 from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -274,6 +275,12 @@ def _record_run(db: Session, job_name: str, success: bool, detail: str = None) -
     Best-effort - a logging failure here must never fail the job itself.
     """
     try:
+        # Persisted detail bypasses the log-sink redactor - a requests/
+        # psycopg2 str(e) can carry a key-bearing URL or DSN, and the
+        # Settings page renders these rows. Redact at the persistence layer.
+        from app.utils.logging_setup import redact_secrets, secret_values
+        if detail:
+            detail = redact_secrets(str(detail), secret_values())
         db.add(UpdaterRun(job_name=job_name, success=success, detail=detail))
         # Prune old rows so the table stays small (90d keeps a quarterly
         # failure history auditable; 30d hid recurring patterns).
@@ -394,13 +401,15 @@ class UpdaterService:
 
     # How old stored market data may get before the daemon makes up a missed
     # run itself, and how long to wait before retrying a failed catch-up.
-    CATCH_UP_MAX_AGE = timedelta(hours=4)
+    # Staleness is counted in missed JSE trading sessions (a wall-clock age
+    # rule ran catch-ups all night/weekend - see _catch_up_if_stale).
+    CATCH_UP_SESSION_READY = dtime(9, 30)  # SAST: 09:00 run's data exists by now
+    # A symbol that missed more sessions than this is a dead feed
+    # (suspended/delisted - the 45d deactivation handles it) or a multi-day
+    # outage, not a missed run: it must not drive a catch-up every retry
+    # interval.
+    CATCH_UP_MAX_MISSED_SESSIONS = 5
     CATCH_UP_RETRY_SECONDS = 30 * 60
-    # A symbol stale longer than this is a dead feed (suspended/delisted -
-    # the 45d deactivation handles it), not a missed run: it must not drive
-    # a catch-up every retry interval. A symbol stale for less is probably a
-    # partial run failure worth retrying between scheduled slots.
-    CATCH_UP_RECOVERABLE_AGE = timedelta(hours=24)
     # A failed backup (e.g. Postgres down) is retried at most this often.
     BACKUP_RETRY_SECONDS = 60 * 60
     # The 18:00 historical job is made up when no successful run is newer
@@ -440,8 +449,8 @@ class UpdaterService:
 
         APScheduler drops jobs that misfire past their grace period (e.g.
         while the machine was asleep or hibernated), so the daemon checks
-        once a minute whether the last successful fetch is older than
-        CATCH_UP_MAX_AGE and makes up the missed run itself. This also
+        once a minute whether stored market data has missed a whole
+        trading session and makes up the missed run itself. This also
         covers daemon startup after downtime.
         """
         now = datetime.now(timezone.utc)
@@ -496,21 +505,42 @@ class UpdaterService:
             if stamps:
                 activity[symbol] = max(stamps)
 
-        now_naive = now.replace(tzinfo=None)
+        # Staleness is measured in missed TRADING SESSIONS, not wall-clock
+        # hours: with a 4h wall-clock rule the daemon ran catch-ups every
+        # ~4.5h all night and all weekend, refetching the same Friday close.
+        # A symbol is stale only when a session with fetchable data has
+        # passed since its last activity.
+        from app.utils.market_days import sa_public_holidays, trading_sessions_between
+
+        now_sast = now.astimezone(bar_tz)
+        today_sast = now_sast.date()
+        # Today's session only counts once its first scheduled run's data
+        # could exist; before that, and on non-trading days, the last
+        # expected session is the previous one.
+        expected_through = today_sast
+        if (
+            now_sast.weekday() >= 5
+            or today_sast in sa_public_holidays(today_sast.year)
+            or now_sast.time() < self.CATCH_UP_SESSION_READY
+        ):
+            expected_through = today_sast - timedelta(days=1)
+
+        def _missed_sessions(ts: datetime) -> int:
+            day = ts.replace(tzinfo=timezone.utc).astimezone(bar_tz).date()
+            return trading_sessions_between(day, expected_through)
+
         priced = [s for s in symbols if s in activity]
-        stale = [s for s in priced if now_naive - activity[s] > self.CATCH_UP_MAX_AGE]
+        missed = {s: _missed_sessions(activity[s]) for s in priced}
+        stale = [s for s in priced if missed[s] >= 1]
         if priced and not stale:
             return
-        if stale and len(stale) < len(priced):
-            # Some symbols are fresh while others are stale - a partial
-            # failure. Only a recently-stale one justifies a catch-up: a
-            # long-dead feed retries on the normal schedule until the 45d
-            # deactivation, instead of triggering a run every retry interval.
-            if not any(
-                now_naive - activity[s] <= self.CATCH_UP_RECOVERABLE_AGE
-                for s in stale
-            ):
-                return
+        if stale and min(missed[s] for s in stale) > self.CATCH_UP_MAX_MISSED_SESSIONS:
+            # Every stale symbol missed many sessions - a dead feed
+            # (suspension/delisting; the 45d deactivation handles it) or a
+            # multi-day outage a 30-minute retry loop can't fix. The
+            # scheduled jobs still record failures (banner/health show
+            # them); catch-up backing off just stops burning API calls.
+            return
 
         self._last_catch_up_attempt = now
         oldest = min(activity.values()) if activity else None
@@ -1111,6 +1141,31 @@ class UpdaterService:
         One-shot modes exit non-zero on failure so Task Scheduler surfaces the
         run as failed instead of silently succeeding.
         """
+        if mode == "logon":
+            # Logon never waits: the debounce file and the lock probe run
+            # BEFORE setup() - init_database's lock wait only fires when a
+            # migration is actually pending, but that could still block a
+            # logon for 10 min mid-job, which is exactly when logon fires.
+            if not _should_run_logon_update(min_seconds=settings.updater_logon_min_interval or 600):
+                logger.info("Skipping logon update: ran too recently")
+                return
+            # Another process fetching right now (the daemon's catch-up,
+            # a dashboard refresh) is refreshing the same data - skip.
+            if not process_lock.JOB_LOCK.acquire(timeout=0):
+                logger.info("Skipping logon update: another process is fetching right now")
+                return
+            try:
+                self.setup()
+                logger.info("Running logon-triggered update")
+                ok = self._update_prices_and_news()
+                # A failed run must not eat the debounce - let the next
+                # logon attempt retry instead of waiting out the interval.
+                if ok:
+                    _record_logon_update()
+            finally:
+                process_lock.JOB_LOCK.release()
+            sys.exit(0 if ok else 1)
+
         self.setup()
 
         # Jobs take the cross-process lock themselves (per job, not per
@@ -1119,27 +1174,6 @@ class UpdaterService:
         # silently "succeeding" with nothing done.
         if mode != "daemon":
             self.process_lock_timeout = PROCESS_LOCK_TIMEOUT_ONE_SHOT
-
-        if mode == "logon":
-            if _should_run_logon_update(min_seconds=settings.updater_logon_min_interval or 600):
-                # Another process fetching right now (the daemon's catch-up,
-                # a dashboard refresh) is refreshing the same data - skip.
-                if not process_lock.JOB_LOCK.acquire(timeout=0):
-                    logger.info("Skipping logon update: another process is fetching right now")
-                    return
-                try:
-                    logger.info("Running logon-triggered update")
-                    ok = self._update_prices_and_news()
-                    # A failed run must not eat the debounce - let the next
-                    # logon attempt retry instead of waiting out the interval.
-                    if ok:
-                        _record_logon_update()
-                finally:
-                    process_lock.JOB_LOCK.release()
-                sys.exit(0 if ok else 1)
-            else:
-                logger.info("Skipping logon update: ran too recently")
-            return
 
         if mode == "price_news":
             logger.info("Running price + news update")

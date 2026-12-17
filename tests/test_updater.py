@@ -241,11 +241,31 @@ def price_service(session_factory):
     return svc
 
 
-def _price_bar(db, symbol, age):
-    """Watchlist a stock whose newest bar (and fetch) is `age` old."""
+def _day_n_sessions_ago(n: int) -> datetime:
+    """Noon UTC on the JSE session `n` sessions before the most recent one.
+
+    The catch-up measures staleness in missed trading sessions, not wall
+    clock - anchoring on the last trading day keeps the tests independent
+    of what weekday they run on (n=0 = fresh data, n>=1 = stale).
+    """
+    import numpy as np
+    from app.utils.market_days import holidays_between
+
+    day = _utcnow().date()
+    holidays = holidays_between(day - timedelta(days=60), day)
+    while not np.is_busday(day, holidays=holidays):
+        day -= timedelta(days=1)
+    for _ in range(n):
+        day -= timedelta(days=1)
+        while not np.is_busday(day, holidays=holidays):
+            day -= timedelta(days=1)
+    return datetime(day.year, day.month, day.day, 12, 0)
+
+
+def _price_bar(db, symbol, ts):
+    """Watchlist a stock whose newest bar (and fetch) is timestamped `ts`."""
     stock = _stock(db, symbol)
     _watch(db, stock)
-    ts = _utcnow() - age
     db.add(StockPrice(stock_id=stock.id, symbol=symbol, close_price=1.0,
                       timestamp=ts, fetched_at=ts))
     db.commit()
@@ -253,24 +273,27 @@ def _price_bar(db, symbol, age):
 
 def test_catch_up_fires_on_partially_stale_symbols(price_service, db):
     """A partially-failed run (one symbol fresh, one stale) must trigger a
-    catch-up - the old max-over-all-symbols check masked it."""
-    _price_bar(db, "NPN", timedelta(hours=1))
-    _price_bar(db, "SOL", timedelta(hours=10))
+    catch-up - the old max-over-all-symbols check masked it. (2 sessions
+    back is >=1 missed even before the 09:30 session-ready cutoff.)"""
+    _price_bar(db, "NPN", _utcnow())
+    _price_bar(db, "SOL", _day_n_sessions_ago(2))
     price_service._catch_up_if_stale()
     price_service._update_prices_and_news.assert_called_once()
 
 
 def test_catch_up_skips_when_all_symbols_fresh(price_service, db):
-    _price_bar(db, "NPN", timedelta(hours=1))
-    _price_bar(db, "SOL", timedelta(hours=2))
+    """Same-session activity is fresh even hours old - weekend/holiday
+    activity must NOT drive catch-up runs."""
+    _price_bar(db, "NPN", _utcnow())
+    _price_bar(db, "SOL", _day_n_sessions_ago(0))
     price_service._catch_up_if_stale()
     price_service._update_prices_and_news.assert_not_called()
 
 
 def test_catch_up_fires_when_all_priced_symbols_stale(price_service, db):
     """Post-downtime recovery: everything stale -> catch-up."""
-    _price_bar(db, "NPN", timedelta(days=3))
-    _price_bar(db, "SOL", timedelta(days=3))
+    _price_bar(db, "NPN", _day_n_sessions_ago(2))
+    _price_bar(db, "SOL", _day_n_sessions_ago(2))
     price_service._catch_up_if_stale()
     price_service._update_prices_and_news.assert_called_once()
 
@@ -278,8 +301,8 @@ def test_catch_up_fires_when_all_priced_symbols_stale(price_service, db):
 def test_catch_up_ignores_a_long_dead_feed(price_service, db):
     """A suspended/delisted feed must not drive a catch-up every retry
     interval - it retries on the normal schedule until the 45d deactivation."""
-    _price_bar(db, "NPN", timedelta(hours=1))
-    _price_bar(db, "SGP", timedelta(days=5))
+    _price_bar(db, "NPN", _utcnow())
+    _price_bar(db, "SGP", _day_n_sessions_ago(10))
     price_service._catch_up_if_stale()
     price_service._update_prices_and_news.assert_not_called()
 
@@ -441,6 +464,19 @@ def test_job_releases_lock_afterwards(isolated_job_lock, session_factory, monkey
     other = process_lock.InterProcessJobLock(isolated_job_lock.path)
     assert other.acquire(timeout=0)
     other.release()
+
+
+def test_record_run_redacts_secrets_from_persisted_detail(session_factory, db, monkeypatch):
+    """Loguru's sink redaction never touches rows - a provider error echoing
+    the API key must not land in updater_runs (or the UI pages reading it)."""
+    monkeypatch.setattr(settings, "twelve_data_api_key", "secretkey123")
+
+    updater._record_run(db, "test_job", False,
+                        "API error: key=secretkey123 rejected")
+
+    run = db.query(UpdaterRun).filter_by(job_name="test_job").one()
+    assert "secretkey123" not in run.detail
+    assert "<redacted>" in run.detail
 
 
 # --- price + news job ----------------------------------------------------

@@ -74,6 +74,48 @@ def test_save_historical_data_backfills_and_deduplicates(db_session):
     assert prices[-1].close_price == pytest.approx(107.0)
 
 
+def test_td_history_is_rescaled_onto_adjusted_close_basis(db_session):
+    """TD serves raw closes; the stored convention is Yahoo's
+    dividend-adjusted close. Bars before an ex-date are multiplied by
+    (1 - dividend / pre-ex close) so no phantom drop enters the series."""
+    from app.models.dividend import Dividend
+
+    stock = Stock(symbol="CFR", name="Richemont")
+    db_session.add(stock)
+    db_session.flush()
+    db_session.add(Dividend(
+        stock_id=stock.id, symbol="CFR", amount=2.0, currency="ZAR",
+        ex_dividend_date=datetime(2024, 1, 12),
+    ))
+    db_session.commit()
+
+    data_service = DataService(db_session)
+    points = [
+        {"datetime": "2024-01-10", "close": "100.0", "volume": "1000"},
+        {"datetime": "2024-01-11", "close": "100.0", "volume": "1000"},
+        {"datetime": "2024-01-12", "close": "98.0", "volume": "1000"},
+        {"datetime": "2024-01-15", "close": "99.0", "volume": "1000"},
+    ]
+    assert data_service._save_historical_data("CFR", points) == 4
+
+    prices = (db_session.query(StockPrice).filter_by(symbol="CFR")
+              .order_by(StockPrice.timestamp).all())
+    # factor = 1 - 2/100 = 0.98 on pre-ex bars only; the series is smooth
+    # (no phantom -2.0 drop at the ex-date).
+    assert [p.close_price for p in prices] == pytest.approx([98.0, 98.0, 98.0, 99.0])
+
+
+def test_td_history_without_dividends_is_saved_raw(db_session):
+    stock = Stock(symbol="CFR", name="Richemont")
+    db_session.add(stock)
+    db_session.commit()
+
+    data_service = DataService(db_session)
+    points = [{"datetime": "2024-01-10", "close": "100.0", "volume": "1000"}]
+    assert data_service._save_historical_data("CFR", points) == 1
+    assert db_session.query(StockPrice).one().close_price == pytest.approx(100.0)
+
+
 def test_save_price_from_quote_refreshes_same_bar(db_session):
     """A re-fetch of the same bar must update OHLCV, not freeze at first fetch."""
     stock = Stock(symbol="NPN", name="Naspers")
