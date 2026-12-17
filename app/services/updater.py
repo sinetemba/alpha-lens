@@ -176,17 +176,30 @@ PROCESS_LOCK_TIMEOUT_DAEMON = 10 * 60
 PROCESS_LOCK_TIMEOUT_ONE_SHOT = 30 * 60
 
 
-def _with_process_lock(job_name: str):
-    """Decorator: run an UpdaterService job under the cross-process lock."""
+def _with_process_lock(job_name: str, run_name: str):
+    """Decorator: run an UpdaterService job under the cross-process lock.
+
+    `run_name` is the updater_runs heartbeat key - the staleness banner keys
+    on it, not on the human-readable job label.
+    """
     def decorate(method):
         @functools.wraps(method)
         def wrapper(self, *args, **kwargs):
             lock = process_lock.JOB_LOCK
             if not lock.acquire(timeout=self.process_lock_timeout):
-                logger.warning(
-                    f"{job_name} skipped: another AlphaLens process is running "
-                    f"a fetch job (waited {self.process_lock_timeout:.0f}s)"
+                detail = (
+                    f"skipped: another process held the job lock for "
+                    f">{self.process_lock_timeout:.0f}s"
                 )
+                logger.warning(f"{job_name} {detail}")
+                # A skipped job must still leave a heartbeat - an invisible
+                # skip looks identical to a healthy schedule, and the
+                # staleness banner can't warn on what was never recorded.
+                db = SessionLocal()
+                try:
+                    _record_run(db, run_name, success=False, detail=detail)
+                finally:
+                    db.close()
                 return False
             try:
                 return method(self, *args, **kwargs)
@@ -259,8 +272,9 @@ def _record_run(db: Session, job_name: str, success: bool, detail: str = None) -
     """
     try:
         db.add(UpdaterRun(job_name=job_name, success=success, detail=detail))
-        # Prune old rows so the table stays small.
-        cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=30)
+        # Prune old rows so the table stays small (90d keeps a quarterly
+        # failure history auditable; 30d hid recurring patterns).
+        cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=90)
         db.query(UpdaterRun).filter(UpdaterRun.finished_at < cutoff).delete()
         db.commit()
     except Exception as e:
@@ -360,6 +374,11 @@ class UpdaterService:
     # run itself, and how long to wait before retrying a failed catch-up.
     CATCH_UP_MAX_AGE = timedelta(hours=4)
     CATCH_UP_RETRY_SECONDS = 30 * 60
+    # A symbol stale longer than this is a dead feed (suspended/delisted -
+    # the 45d deactivation handles it), not a missed run: it must not drive
+    # a catch-up every retry interval. A symbol stale for less is probably a
+    # partial run failure worth retrying between scheduled slots.
+    CATCH_UP_RECOVERABLE_AGE = timedelta(hours=24)
     # A failed backup (e.g. Postgres down) is retried at most this often.
     BACKUP_RETRY_SECONDS = 60 * 60
     # The 18:00 historical job is made up when no successful run is newer
@@ -409,50 +428,72 @@ class UpdaterService:
             symbols = _get_tracked_symbols(db)
             if not symbols:
                 return
-            # Scope to tracked symbols: commodity/gold snapshot rows (AV_*,
-            # XAU_* written by dashboard page visits) must not make stale JSE
-            # data look fresh.
-            latest_fetched, latest_bar = db.query(
-                func.max(StockPrice.fetched_at), func.max(StockPrice.timestamp)
-            ).filter(StockPrice.symbol.in_(symbols)).first()
+            # Per-symbol newest activity (fetched_at / bar timestamp). Scoped
+            # to tracked symbols: commodity/gold snapshot rows (AV_*, XAU_*
+            # written by dashboard page visits) must not make stale JSE data
+            # look fresh. A single max() over ALL symbols let one fresh
+            # symbol hide a partially-failed run - the rest stayed stale.
+            rows = db.query(
+                StockPrice.symbol,
+                func.max(StockPrice.fetched_at),
+                func.max(StockPrice.timestamp),
+            ).filter(
+                StockPrice.symbol.in_(symbols)
+            ).group_by(StockPrice.symbol).all()
         except Exception as e:
             logger.warning(f"Catch-up freshness check failed: {e}")
             return
         finally:
             db.close()
 
-        if latest_bar is not None:
-            # `timestamp` is naive exchange-local midnight, not a UTC instant
-            # like fetched_at - convert before comparing so a recent bar can't
-            # look up to a UTC-offset's worth "newer" than it really is.
-            try:
-                latest_bar = (
-                    latest_bar.replace(tzinfo=ZoneInfo(settings.scheduler_timezone))
+        # `timestamp` is naive exchange-local midnight, not a UTC instant
+        # like fetched_at - convert before comparing so a recent bar can't
+        # look up to a UTC-offset's worth "newer" than it really is.
+        try:
+            bar_tz = ZoneInfo(settings.scheduler_timezone)
+        except Exception as e:
+            # SCHEDULER_TIMEZONE is user-configurable - a bad value raises
+            # ZoneInfoNotFoundError; skip this check rather than crash.
+            logger.warning(f"Catch-up bar-time conversion failed: {e}")
+            return
+        activity: dict[str, datetime] = {}
+        for symbol, fetched_at, bar_ts in rows:
+            if bar_ts is not None:
+                bar_ts = (
+                    bar_ts.replace(tzinfo=bar_tz)
                     .astimezone(timezone.utc)
                     .replace(tzinfo=None)
                 )
-            except Exception as e:
-                # SCHEDULER_TIMEZONE is user-configurable - a bad value raises
-                # ZoneInfoNotFoundError; skip this check rather than crash.
-                logger.warning(f"Catch-up bar-time conversion failed: {e}")
-                return
-        latest = max(
-            (t for t in (latest_fetched, latest_bar) if t is not None), default=None
-        )
-        if latest is not None:
-            if latest.tzinfo is None:
-                latest = latest.replace(tzinfo=timezone.utc)
-            if now - latest <= self.CATCH_UP_MAX_AGE:
+            stamps = [t for t in (fetched_at, bar_ts) if t is not None]
+            if stamps:
+                activity[symbol] = max(stamps)
+
+        now_naive = now.replace(tzinfo=None)
+        priced = [s for s in symbols if s in activity]
+        stale = [s for s in priced if now_naive - activity[s] > self.CATCH_UP_MAX_AGE]
+        if priced and not stale:
+            return
+        if stale and len(stale) < len(priced):
+            # Some symbols are fresh while others are stale - a partial
+            # failure. Only a recently-stale one justifies a catch-up: a
+            # long-dead feed retries on the normal schedule until the 45d
+            # deactivation, instead of triggering a run every retry interval.
+            if not any(
+                now_naive - activity[s] <= self.CATCH_UP_RECOVERABLE_AGE
+                for s in stale
+            ):
                 return
 
         self._last_catch_up_attempt = now
+        oldest = min(activity.values()) if activity else None
         logger.info(
-            f"Market data stale (last fetch: {latest or 'never'}) - running catch-up update"
+            f"Market data stale ({len(stale)}/{len(priced) or len(symbols)} "
+            f"priced symbols, last activity: {oldest or 'never'}) - running catch-up update"
         )
         if not self._update_prices_and_news():
             logger.warning("Catch-up update did not complete successfully")
 
-    @_with_process_lock("Price + news update")
+    @_with_process_lock("Price + news update", run_name="price_news_update")
     def _update_prices_and_news(self) -> bool:
         """3x-daily job: update tracked stock prices and collect news.
 
@@ -543,7 +584,7 @@ class UpdaterService:
                     db.close()
                 self._job_lock.release()
 
-    @_with_process_lock("Historical update")
+    @_with_process_lock("Historical update", run_name="daily_historical")
     def _update_historical(self) -> bool:
         """Daily job: update historical data and dividends for tracked symbols."""
         if not self._historical_lock.acquire(blocking=False):
@@ -653,7 +694,7 @@ class UpdaterService:
                     db.close()
                 self._historical_lock.release()
 
-    @_with_process_lock("Holding SENS refresh")
+    @_with_process_lock("Holding SENS refresh", run_name="holding_sens_refresh")
     def _update_holding_sens(self) -> bool:
         """One-shot: refresh SENS for held shares (`run_updater.py --sens`)."""
         db = SessionLocal()
@@ -667,7 +708,7 @@ class UpdaterService:
         finally:
             db.close()
 
-    @_with_process_lock("Close normalization")
+    @_with_process_lock("Close normalization", run_name="close_normalization")
     def _normalize_closes(self) -> bool:
         """One-shot repair: rewrite stored bars on the adjusted-close convention.
 
@@ -725,7 +766,7 @@ class UpdaterService:
         if not self._update_historical():
             logger.warning("Historical catch-up did not complete successfully")
 
-    @_with_process_lock("Weekly cleanup")
+    @_with_process_lock("Weekly cleanup", run_name="weekly_cleanup")
     def _weekly_cleanup(self) -> bool:
         """Weekly job: delete old news articles and old notifications."""
         logger.info("Running weekly cleanup")
@@ -778,7 +819,7 @@ class UpdaterService:
             finally:
                 db.close()
 
-    @_with_process_lock("Stock split check")
+    @_with_process_lock("Stock split check", run_name="stock_split_check")
     def _apply_splits(self) -> bool:
         """One-shot: apply Yahoo stock splits to held symbols (`--splits`)."""
         db = SessionLocal()
@@ -799,7 +840,7 @@ class UpdaterService:
         finally:
             db.close()
 
-    @_with_process_lock("SENS IPO scan")
+    @_with_process_lock("SENS IPO scan", run_name="ipo_listings")
     def _update_ipo_listings(self) -> bool:
         """Daily job: scan Moneyweb SENS for IPO announcements (public page)."""
         logger.info("Running SENS IPO scan")
@@ -823,7 +864,7 @@ class UpdaterService:
             finally:
                 db.close()
 
-    @_with_process_lock("Database backup")
+    @_with_process_lock("Database backup", run_name="database_backup")
     def _run_backup(self) -> bool:
         """Back up the database and record the run."""
         logger.info("Running database backup")
@@ -832,6 +873,8 @@ class UpdaterService:
         try:
             path = backup.backup_database()
             detail = path.name
+            if backup.last_backup_verified is False:
+                detail += " (unverified - pg_restore not found)"
             ok = True
             return True
         except Exception as e:

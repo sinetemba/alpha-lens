@@ -1,5 +1,6 @@
 from collections import Counter
 from typing import Optional
+import re
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -18,6 +19,7 @@ from app.models.transaction import PortfolioTransaction
 from app.models.stock import Stock, StockPrice
 from app.models.watchlist import WatchlistItem
 from app.dashboard.utils import (
+    CENTS_CONVERSION_RATIO,
     format_stock_label,
     is_market_data_stale,
     PriceSnapshot,
@@ -29,9 +31,11 @@ from app.dashboard.utils import (
     _to_display_tz,
 )
 from app.collectors.easyequities import EasyEquitiesCollector
+from app.collectors.moneyweb import MoneywebCollector
 from app.services.holding_sens import holding_statuses, pending_actions
-from app.services.portfolio_valuation import update_holding_values, update_portfolio_totals
+from app.services.portfolio_valuation import _today, update_holding_values, update_portfolio_totals
 from app.services.price_queries import get_latest_and_previous_prices
+from app.utils.market_days import trading_sessions_between
 # The sync itself is Streamlit-free in services.easyequities_sync so the
 # headless updater can run it too; these names are re-exported for tests.
 from app.services.easyequities_sync import (
@@ -43,6 +47,14 @@ from app.services.easyequities_sync import (
 )
 from datetime import datetime, timedelta, timezone
 from loguru import logger
+
+
+EE_ACCOUNT_LOCKED_MESSAGE = (
+    "🔒 **EasyEquities has locked this account.** Check the email on your "
+    "EasyEquities account for an unlock or verification message (EasyID), or "
+    "sign in on the EasyEquities website to resolve it, then click "
+    "**Refresh Portfolio** to retry."
+)
 
 
 def show_portfolio(db: Session):
@@ -87,8 +99,15 @@ def show_portfolio(db: Session):
     # holdings.updated_at, which is also bumped by unrelated writes like
     # manual "Add Holding" or the local price fallback, and rather than
     # session_state, which resets on every app restart / new browser session).
+    # A failed sync backs off for EE_SYNC_COOLDOWN_MINUTES so a broken login
+    # isn't hammered (and the account possibly locked) on every page load.
+    EE_SYNC_COOLDOWN_MINUTES = 15
+    cooldown_until = st.session_state.get("ee_sync_cooldown_until")
+    in_cooldown = cooldown_until is not None and datetime.now() < cooldown_until
     should_sync = collector.enabled and (
-        refresh_requested or not holdings or is_market_data_stale(portfolio.last_easyequities_sync)
+        refresh_requested  # a manual refresh always tries, cooldown or not
+        or (not in_cooldown
+            and (not holdings or is_market_data_stale(portfolio.last_easyequities_sync)))
     )
 
     synced_holdings = None
@@ -98,14 +117,20 @@ def show_portfolio(db: Session):
             with st.spinner(spinner_message):
                 synced_holdings = _sync_portfolio_from_easyequities(db, portfolio.id, collector)
             if synced_holdings is None:
-                error_detail = f" Error: {collector.last_error}" if collector.last_error else ""
-                st.warning(f"EasyEquities sync failed. Showing the most recent database values.{error_detail}")
+                st.session_state["ee_sync_cooldown_until"] = (
+                    datetime.now() + timedelta(minutes=EE_SYNC_COOLDOWN_MINUTES))
+                _render_ee_sync_failure(collector, holdings)
             else:
+                st.session_state.pop("ee_sync_cooldown_until", None)
                 portfolio.last_easyequities_sync = datetime.now(timezone.utc).replace(tzinfo=None)
                 db.commit()
                 if refresh_requested:
                     st.success(f"Synced {synced_holdings} holding{'s' if synced_holdings != 1 else ''} from EasyEquities.")
         else:
+            if in_cooldown:
+                # Same failure state as a fresh sync attempt - keep the notice
+                # and the MoneyWeb estimate visible without re-hammering login.
+                _render_ee_sync_failure(collector, holdings)
             # Data is still fresh (synced within cache_ttl_seconds) — skip the network
             # round-trip to EasyEquities on this rerun and keep the last synced values.
             synced_holdings = 0
@@ -213,8 +238,11 @@ def show_portfolio(db: Session):
                     )
                 else:
                     # Cents-vs-Rand guard, same convention as the dividend
-                    # path: >20x the close near the purchase date is almost
-                    # certainly cents (entered R5,400 for SOL instead of R54).
+                    # path: far above the close near the purchase date is
+                    # almost certainly cents (entered R5,400 for SOL instead
+                    # of R54). CENTS_CONVERSION_RATIO, not the old 20x - a
+                    # penny share's legitimate buy price easily beats 20x
+                    # (R20 on a R0.85 stock) and must not be divided.
                     from app.services.data_service import DataService
                     purchase_dt = datetime.combine(purchase_date, datetime.min.time())
                     closes = db.query(
@@ -226,7 +254,7 @@ def show_portfolio(db: Session):
                         StockPrice.timestamp <= purchase_dt + timedelta(days=730),
                     ).all()
                     near = DataService._close_near(closes, purchase_dt)
-                    cents_converted = bool(near and purchase_price > near * 20)
+                    cents_converted = bool(near and purchase_price > near * CENTS_CONVERSION_RATIO)
                     if cents_converted:
                         purchase_price = purchase_price / 100
                     saved = _add_holding(db, portfolio.id, symbol, quantity, purchase_price, purchase_date)
@@ -277,10 +305,13 @@ def show_portfolio(db: Session):
                 if accounts:
                     st.session_state["ee_accounts"] = accounts
                 else:
-                    error_msg = "Could not fetch accounts. Check your EasyEquities credentials."
-                    if collector.last_error:
-                        error_msg += f"\n\nError: {collector.last_error}"
-                    st.error(error_msg)
+                    if getattr(collector, "account_locked", False):
+                        st.error(EE_ACCOUNT_LOCKED_MESSAGE)
+                    else:
+                        error_msg = "Could not fetch accounts. Check your EasyEquities credentials."
+                        if collector.last_error:
+                            error_msg += f"\n\nError: {collector.last_error}"
+                        st.error(error_msg)
                     st.session_state.pop("ee_accounts", None)
 
             accounts = st.session_state.get("ee_accounts")
@@ -372,7 +403,7 @@ def show_portfolio(db: Session):
         if h.symbol and is_jse_tracked_account(h.account_type)
     }
     stats_map = _holding_price_stats(db, sorted(all_jse_symbols))
-    statuses = holding_statuses(db, sorted(all_jse_symbols))
+    statuses = _cached_holding_statuses(db, sorted(all_jse_symbols))
 
     # Render a table for each account type
     for account_type, group_holdings in account_groups.items():
@@ -478,7 +509,7 @@ def _render_unpriced_notice(db: Session, holdings: list, portfolio: Portfolio) -
     )
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     cutoff = now - timedelta(days=UNPRICED_AFTER_DAYS)
-    statuses = holding_statuses(db, symbols)
+    statuses = _cached_holding_statuses(db, symbols)
     names = {h.symbol: (h.stock.name if h.stock else None) for h in holdings}
 
     # Decision-type SENS (offers, delisting, business rescue) on ANY held
@@ -712,6 +743,10 @@ def _get_group_latest_and_previous_prices(
     return get_latest_and_previous_prices(db, symbols)
 
 
+@st.cache_data(
+    ttl=300, show_spinner=False,
+    hash_funcs={Session: lambda db: id(db.bind), list: lambda x: hash(tuple(sorted(x)))},
+)
 def _holding_price_stats(db: Session, symbols: list[str]) -> dict[str, dict]:
     """52-week/trend stats per symbol for the Action column - one query,
     grouped in Python (a per-symbol query per holding would be ~20 hits).
@@ -747,7 +782,9 @@ def _holding_price_stats(db: Session, symbols: list[str]) -> dict[str, dict]:
             # "Buy - recovering" from weeks-old moves).
             "not_trading": (
                 len(recent_volumes) >= NOT_TRADING_WINDOW
-                and sum(1 for v in recent_volumes if not v) >= NOT_TRADING_MIN_ZERO_DAYS
+                # Only literal 0s - glitch volumes are stored NULL by the
+                # save path, and `not v` would count those as zero days.
+                and sum(1 for v in recent_volumes if v == 0) >= NOT_TRADING_MIN_ZERO_DAYS
                 and len({round(c, 6) for c in recent_closes}) == 1
             ),
         }
@@ -759,6 +796,16 @@ def _holding_price_stats(db: Session, symbols: list[str]) -> dict[str, dict]:
 # Thin-but-alive shares (PMV: 14 zero days, 5 different prices) keep signals.
 NOT_TRADING_WINDOW = 20
 NOT_TRADING_MIN_ZERO_DAYS = 15
+
+
+@st.cache_data(
+    ttl=300, show_spinner=False,
+    hash_funcs={Session: lambda db: id(db.bind), list: lambda x: hash(tuple(sorted(x)))},
+)
+def _cached_holding_statuses(db: Session, symbols: list[str]):
+    """5-min cache for the SENS status scan - the 12-phrase ilike OR over
+    sens_announcements is unindexable and was paid up to 3x per render."""
+    return holding_statuses(db, symbols)
 
 
 def _holding_action(gain_loss_pct, stats: dict, watch: Optional[WatchlistItem] = None) -> str:
@@ -836,7 +883,7 @@ def _render_holdings_table(
     if stats_map is None:
         stats_map = _holding_price_stats(db, jse_symbols)
     if statuses is None:
-        statuses = holding_statuses(db, jse_symbols)
+        statuses = _cached_holding_statuses(db, jse_symbols)
     suspended = {s for s, status in statuses.items() if status.suspended}
     watched = {
         w.symbol: w
@@ -858,7 +905,9 @@ def _render_holdings_table(
         elif stats_map.get(holding.symbol, {}).get("not_trading"):
             action = "— not trading"
         elif holding.symbol not in stats_map:
-            action = "Sell — no prices"
+            # No bars in 370d could be a feed outage as much as a dead
+            # stock - "Sell" dressed a data gap up as advice.
+            action = "— no prices"
         else:
             action = _holding_action(
                 holding.gain_loss_percentage, stats_map[holding.symbol], watched.get(holding.symbol)
@@ -955,11 +1004,22 @@ def _render_holdings_table(
     # USD-account holdings resolve to the wrong instrument via .JO lookups)
     symbols = [h.symbol for h in holdings if h.symbol and is_jse_tracked_account(h.account_type)]
     prices = _get_group_latest_and_previous_prices(db, symbols)
+    # Only bars on the newest session count - a suspended holding's old last
+    # move is not "today's" gain (nothing bounds how stale `latest` can be).
+    market_day = max(
+        (latest.timestamp.date() for latest, _ in prices.values() if latest),
+        default=None,
+    )
+    if market_day is not None and trading_sessions_between(market_day, _today()) >= 5:
+        market_day = None  # every series is stale - no current "daily" move
     today_gain = 0.0
     yesterday_value = 0.0
     for h in holdings:
         latest, prev = prices.get(h.symbol, (None, None))
-        if latest and prev and prev.close_price is not None and h.quantity:
+        if (
+            latest and prev and prev.close_price is not None and h.quantity
+            and market_day and latest.timestamp.date() == market_day
+        ):
             today_gain += (latest.close_price - prev.close_price) * h.quantity
             yesterday_value += prev.close_price * h.quantity
 
@@ -1269,12 +1329,116 @@ def _remove_holding(
     db.commit()
 
 
+@st.cache_data(
+    ttl=300, show_spinner=False,
+    hash_funcs={
+        Session: lambda db: id(db.bind),
+        # Holding id/qty/purchase-date cover everything the income query reads.
+        list: lambda hs: hash(tuple(
+            (h.id, h.quantity, h.purchase_date, h.portfolio_id, h.account_type)
+            for h in hs
+        )),
+    },
+)
+def _cached_dividend_income(db: Session, holdings: list) -> dict:
+    """5-min cache for the dividend-income attribution - its two table scans
+    ran on every widget interaction via _update_holding_values."""
+    from app.services.portfolio_valuation import dividend_income_by_holding
+    return dividend_income_by_holding(db, holdings)
+
+
 def _update_holding_values(db: Session, holdings: list) -> None:
     """Revalue holdings from stored prices (see services.portfolio_valuation),
-    using this page's cached latest-price lookup."""
-    update_holding_values(db, holdings, price_lookup=_get_group_latest_and_previous_prices)
+    using this page's cached latest-price and dividend-income lookups."""
+    update_holding_values(
+        db, holdings,
+        price_lookup=_get_group_latest_and_previous_prices,
+        incomes=_cached_dividend_income(
+            db, [h for h in holdings if is_jse_tracked_account(h.account_type)]
+        ),
+    )
 
 
 def _update_portfolio_totals(db: Session, portfolio: Portfolio, holdings: list) -> None:
     """Recompute portfolio summary metrics and record today's value snapshot."""
     update_portfolio_totals(db, portfolio, holdings)
+
+
+_MW_ETF_NAME = re.compile(r"\bETF\b|Exchange Traded", re.IGNORECASE)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_moneyweb_prices(symbols_and_types: tuple) -> dict:
+    """{symbol: (date, price)} from Moneyweb's public graph feed. 5-min cache -
+    40+ sequential fetches must not re-run on every widget interaction."""
+    collector = MoneywebCollector()
+    prices = {}
+    for symbol, gtype in symbols_and_types:
+        latest = collector.get_latest_price(symbol, gtype)
+        if latest:
+            prices[symbol] = latest
+    return prices
+
+
+def _render_ee_sync_failure(collector: EasyEquitiesCollector, holdings: list) -> None:
+    """Sync-failure notice. A locked account gets its own message - the fix
+    is account-side (unlock email / sign in on the site), so a generic
+    'check your credentials' warning would send the user the wrong way."""
+    if getattr(collector, "account_locked", False):
+        st.error(f"{EE_ACCOUNT_LOCKED_MESSAGE} Showing the most recent database values.")
+    else:
+        error_detail = f" Error: {collector.last_error}" if collector.last_error else ""
+        st.warning(f"EasyEquities sync failed. Showing the most recent database values.{error_detail}")
+    _render_moneyweb_fallback(holdings)
+
+
+def _render_moneyweb_fallback(holdings: list) -> None:
+    """Temporary MoneyWeb-priced estimate, rendered beneath the sync-failure
+    warning so a dead EasyEquities session isn't stuck on stale DB prices."""
+    jse = [h for h in holdings if is_jse_tracked_account(h.account_type)]
+    if not jse:
+        return
+    keys = tuple(
+        (h.symbol, "fund" if _MW_ETF_NAME.search(h.stock.name if h.stock else "") else "share")
+        for h in jse
+    )
+    with st.spinner("Estimating portfolio value from MoneyWeb prices..."):
+        prices = _cached_moneyweb_prices(keys)
+    if not prices:
+        st.caption("Temporary MoneyWeb valuation unavailable - no prices resolved.")
+        return
+
+    rows, total, cost_total, asof = [], 0.0, 0.0, None
+    for h in jse:
+        latest = prices.get(h.symbol)
+        if not latest:
+            continue
+        pdate, price = latest
+        value = h.quantity * price
+        cost = h.quantity * (h.purchase_price or 0)
+        rows.append({
+            "Symbol": h.symbol,
+            "Name": h.stock.name if h.stock else "",
+            "Units": h.quantity,
+            "Price (R)": price,
+            "As of": pdate,
+            "Value (R)": value,
+            "P/L (R)": value - cost,
+        })
+        total += value
+        cost_total += cost
+        asof = pdate if asof is None or pdate > asof else asof
+
+    pl = total - cost_total
+    st.info(
+        f"**Temporary valuation via MoneyWeb** - {len(rows)}/{len(jse)} holdings priced: "
+        f"**R {total:,.2f}** (cost R {cost_total:,.2f}, "
+        f"P/L {'+' if pl >= 0 else '-'}R {abs(pl):,.2f}). "
+        f"Prices as of {asof:%d %b %Y}; ETF NAVs may lag a trading day."
+    )
+    with st.expander("MoneyWeb price detail"):
+        st.dataframe(
+            pd.DataFrame(rows).sort_values("Value (R)", ascending=False),
+            hide_index=True,
+            use_container_width=True,
+        )

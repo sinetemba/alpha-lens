@@ -72,8 +72,10 @@ def crypto_value(holdings: list, markets: dict, luno_prices: dict) -> Optional[f
     values = []
     for h in holdings:
         price = crypto_price(h, markets, luno_prices)
-        if not price:
+        if price is None:
             return None
+        # A 0.0 price is a real quote (dead/dust coin at zero) - it
+        # contributes R0, not "unpriced".
         values.append(h.quantity * price)
     return sum(values)
 

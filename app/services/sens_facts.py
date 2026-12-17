@@ -50,11 +50,29 @@ _RAND = re.compile(
     re.I | re.S,
 )
 _CENTS = re.compile(
-    r"(?P<c>\d+(?:[.,]\d+)?)\s*(?:South African\s+)?cents\s+per\s+(?:\w+\s+)?share", re.I
+    r"(?P<c>\d[\d\s,]*\d(?:\.\d+)?|\d(?:\.\d+)?)\s*(?:South African\s+)?cents\s+per\s+(?:\w+\s+)?share",
+    re.I,
+)
+_RAND_PER_SHARE = re.compile(
+    r"R\s?(?P<amt>\d[\d\s,]*\d(?:\.\d+)?|\d(?:\.\d+)?)\s*per\s+(?:\w+\s+)?share", re.I
 )
 _IRREVOCABLE = re.compile(
     r"irrevocable undertakings?[^.]{0,250}?(?P<pct>\d{1,2}(?:[.,]\d+)?)\s?%", re.I | re.S
 )
+
+
+def _num_text(raw: str) -> str:
+    """Display a captured price figure: "1,250" is thousands, "7,2" decimal.
+
+    Only a lone comma with <=2 digits after it is a decimal separator; a
+    comma grouping exactly 3 digits is thousands and stays.
+    """
+    raw = raw.strip().rstrip(",.").replace(" ", "")
+    if re.fullmatch(r"\d{1,3}(,\d{3})+(\.\d+)?", raw):
+        return raw
+    if "," in raw and "." not in raw:
+        return raw.replace(",", ".")
+    return raw
 
 
 def _short_date(m: re.Match) -> str:
@@ -128,7 +146,11 @@ def extract_facts(text: Optional[str]) -> list[str]:
 
     m = _CENTS.search(flat)
     if m:
-        facts.append(f"Offer price {m.group('c').replace(',', '.')}c per share")
+        facts.append(f"Offer price {_num_text(m.group('c'))}c per share")
+    else:
+        m = _RAND_PER_SHARE.search(flat)
+        if m:
+            facts.append(f"Offer price R{_num_text(m.group('amt'))} per share")
     m = _RAND.search(flat)
     if m:
         amount = _rand_text(m.group("amt"), m.group("unit"))

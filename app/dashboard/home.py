@@ -3,6 +3,7 @@ import pandas as pd
 import streamlit as st
 from datetime import datetime, timezone
 from typing import Optional
+from zoneinfo import ZoneInfo
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.models.base import SessionLocal
@@ -26,6 +27,7 @@ from app.dashboard.utils import (
 from app.dashboard.portfolio import EXCLUDED_ACCOUNT_TYPES, EXCLUDED_PORTFOLIO_SYMBOLS
 from app.services.net_worth import compute_net_worth
 from app.services.price_queries import get_latest_and_previous_prices
+from app.utils.market_days import trading_sessions_between
 
 
 
@@ -249,13 +251,23 @@ def _render_home_refresh_control(db: Session, symbols: list[str]) -> None:
 @st.cache_data(ttl=60, show_spinner=False, hash_funcs={Session: lambda db: id(db.bind)})
 def _get_jse_index(db: Session) -> str:
     """Get current JSE index value from the database."""
-    latest = db.query(StockPrice).filter(
+    row = db.query(StockPrice.close_price).filter(
         StockPrice.symbol == settings.jse_index_yf_symbol
     ).order_by(StockPrice.timestamp.desc()).first()
 
-    if latest and latest.close_price:
-        return f"{latest.close_price:,.0f}"
+    if row:
+        return f"{row[0]:,.0f}"
     return "N/A"
+
+
+# A bar this many JSE sessions old is a stale close, not a daily move.
+_STALE_BAR_SESSIONS = 5
+
+
+def _today_sast():
+    return datetime.now(timezone.utc).astimezone(
+        ZoneInfo(settings.scheduler_timezone)
+    ).date()
 
 
 @st.cache_data(ttl=60, show_spinner=False, hash_funcs={Session: lambda db: id(db.bind)})
@@ -266,6 +278,8 @@ def _get_jse_change(db: Session) -> str:
 
     if not latest:
         return "N/A"
+    if trading_sessions_between(latest.timestamp.date(), _today_sast()) >= _STALE_BAR_SESSIONS:
+        return "N/A"  # index feed stale - a weeks-old move isn't a day change
 
     if prev and prev.close_price and prev.close_price > 0:
         change_pct = ((latest.close_price - prev.close_price) / prev.close_price) * 100
@@ -331,21 +345,36 @@ def _get_portfolio_change(db: Session, holdings: list) -> str:
 
 
 def _get_daily_gain(db: Session, holdings: list) -> float:
-    """Get daily portfolio gain/loss by comparing current prices to previous day's close."""
+    """Sum each holding's most recent SESSION's move.
+
+    Only symbols whose latest bar falls on the newest session in the data
+    count - the previous-day window bounds how far back `prev` may sit but
+    nothing bounds `latest`, so a suspended stock's months-old last move
+    used to be summed in as "today's" gain.
+    """
     if not holdings:
         return 0.0
 
     prices = _get_latest_and_previous_prices(db, [h.symbol for h in holdings])
-    daily_gain = 0.0
+    market_day = max(
+        (latest.timestamp.date() for latest, _ in prices.values() if latest),
+        default=None,
+    )
+    if market_day is None:
+        return 0.0
+    if trading_sessions_between(market_day, _today_sast()) >= _STALE_BAR_SESSIONS:
+        return 0.0  # every held series is stale - no current "daily" move
 
+    daily_gain = 0.0
     for h in holdings:
         if not h.quantity:
             continue
         latest, prev = prices.get(h.symbol, (None, None))
-        if not latest:
+        if not latest or not prev or not prev.close_price:
             continue
-        if prev and prev.close_price:
-            daily_gain += (latest.close_price - prev.close_price) * h.quantity
+        if latest.timestamp.date() != market_day:
+            continue  # no bar on the last session - it made no day move
+        daily_gain += (latest.close_price - prev.close_price) * h.quantity
 
     return daily_gain
 
@@ -536,5 +565,6 @@ def _render_news_feed(db: Session):
         )
         with st.expander(f"**{article.title}** - {article.source}"):
             st.markdown(f"*Published: {published}*")
-            st.markdown(article.summary)
+            if article.summary:
+                st.markdown(article.summary)
             st.markdown(f"[Read more]({article.url})")

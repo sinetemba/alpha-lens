@@ -1,9 +1,11 @@
+import json
 import streamlit as st
 from sqlalchemy.orm import Session
 
 from app.config.settings import settings
 from app.models.base import utcnow_naive
 from app.models.notification import Notification
+from app.notifications.notification_service import MAX_SEND_ATTEMPTS
 from app.dashboard.utils import _to_display_tz, render_updater_status_banner
 
 # Alerts the updater can raise - icons only, matching is by stored type.
@@ -39,6 +41,12 @@ def show_notifications(db: Session):
     st.caption("Alerts raised by the updater - SENS for your shares, prices, technicals, IPOs and system notices.")
     render_updater_status_banner(db)
 
+    # Button/rerun feedback (mark-shown-as-read below).
+    flash = st.session_state.pop("notifications_flash", None)
+    if flash:
+        level, message = flash
+        getattr(st, level)(message)
+
     if not settings.notification_enabled:
         st.warning(
             "External delivery is disabled (NOTIFICATION_ENABLED=false). Alerts still "
@@ -46,18 +54,49 @@ def show_notifications(db: Session):
             "and configure a channel (email/ntfy/Discord/Telegram) in .env to enable delivery."
         )
 
+    # Type list - 17 unread SENS mixed routine notices (director dealings,
+    # interest payments) with the two that needed a decision (Nov 2026).
+    types_present = [t for (t,) in db.query(Notification.type).distinct().all() if t]
+    type_options = sorted(types_present, key=lambda t: list(_TYPE_LABELS).index(t) if t in _TYPE_LABELS else 99)
+
+    # "Show types" defaults to everything AND auto-includes types that first
+    # appear later: a stored include-list only knows the types that existed
+    # when it was saved, so a first-ever ipo/sens alert used to be filtered
+    # out without the user deselecting anything. _seen_options remembers the
+    # options known at last check - a type the user unselected is in it (so
+    # it stays unselected), a brand-new type is not (so it's appended).
+    sel_key = "notifications_show_types"
+    seen_key = "notifications_show_types_seen"
+    stored_selection = st.session_state.get(sel_key)
+    seen_options = st.session_state.get(seen_key) or []
+    new_types = [t for t in type_options if t not in seen_options]
+    if stored_selection is None:
+        st.session_state[sel_key] = list(type_options)
+    elif new_types:
+        st.session_state[sel_key] = list(stored_selection) + new_types
+    st.session_state[seen_key] = list(type_options)
+    effective_selection = st.session_state[sel_key]
+
     unread_count = db.query(Notification).filter(Notification.is_read == False).count()
 
     col1, col2, col3 = st.columns([1, 1, 2])
     with col1:
         st.metric("Unread", unread_count)
     with col2:
-        if st.button("✅ Mark all as read", disabled=unread_count == 0):
-            db.query(Notification).filter(Notification.is_read == False).update({
-                "is_read": True,
-                "read_at": utcnow_naive(),
-            })
+        if st.button(
+            "✅ Mark shown as read", disabled=unread_count == 0, key="mark_shown_read",
+            help="Mark every unread notification matching the current filters "
+                 "(Show + Show types) as read.",
+        ):
+            mark_query = db.query(Notification).filter(Notification.is_read == False)
+            if set(effective_selection) != set(type_options):
+                mark_query = mark_query.filter(Notification.type.in_(effective_selection))
+            marked = mark_query.update({"is_read": True, "read_at": utcnow_naive()})
             db.commit()
+            st.session_state["notifications_flash"] = (
+                "success",
+                f"Marked {marked} notification{'s' if marked != 1 else ''} as read.",
+            )
             st.rerun()
     with col3:
         filter_choice = st.radio(
@@ -67,50 +106,65 @@ def show_notifications(db: Session):
             key="notifications_filter",
         )
 
-    # Type filter - 17 unread SENS mixed routine notices (director dealings,
-    # interest payments) with the two that needed a decision (Nov 2026).
-    types_present = [t for (t,) in db.query(Notification.type).distinct().all() if t]
-    type_options = sorted(types_present, key=lambda t: list(_TYPE_LABELS).index(t) if t in _TYPE_LABELS else 99)
     chosen_types = st.multiselect(
-        "Types",
+        "Show types",
         type_options,
-        default=type_options,
         format_func=lambda t: f"{_TYPE_ICONS.get(t, '🔔')} {_TYPE_LABELS.get(t, t)}",
-        key="notifications_types",
+        key=sel_key,
+        help="Unselect a type to hide it - brand new alert types show up automatically.",
     )
+    types_filtered = set(chosen_types) != set(type_options)
 
     st.markdown("---")
 
     query = db.query(Notification)
     if filter_choice == "Unread":
         query = query.filter(Notification.is_read == False)
-    if chosen_types != type_options:
+    if types_filtered:
         query = query.filter(Notification.type.in_(chosen_types))
 
     total = query.count()
+    shown = st.session_state.get("notifications_limit") or _PAGE_SIZE
     notifications = (
-        query.order_by(Notification.created_at.desc()).limit(_PAGE_SIZE).all()
+        query.order_by(Notification.created_at.desc()).limit(shown).all()
     )
 
-    if not notifications:
-        st.info("No notifications match." if filter_choice == "All" or chosen_types != type_options
+    # Decision-type alerts are fetched separately and always on top: they
+    # used to be found inside the page slice, so an unread "Action may be
+    # needed" older than the 50 most recent was invisible AND unreachable.
+    pinned_query = db.query(Notification).filter(
+        Notification.is_read == False,
+        Notification.title.like(f"{ACTION_PREFIX}%"),
+    )
+    if types_filtered:
+        pinned_query = pinned_query.filter(Notification.type.in_(chosen_types))
+    pinned = pinned_query.order_by(Notification.created_at.desc()).all()
+
+    if not notifications and not pinned:
+        st.info("No notifications match." if filter_choice == "All" or types_filtered
                 else "No unread notifications.")
         return
 
-    # Decision-type alerts first, then everything else newest-first.
-    pinned = [n for n in notifications if _action_needed(n) and not n.is_read]
+    pinned_ids = {n.id for n in pinned}
+    rest = [n for n in notifications if n.id not in pinned_ids]
     if pinned:
         st.markdown(f"#### ⚠️ May need a decision ({len(pinned)})")
         for n in pinned:
             _render_notification(db, n)
-        st.markdown("#### Everything else")
-    rest = [n for n in notifications if n not in pinned]
-
-    if total > _PAGE_SIZE:
-        st.caption(f"Showing the {_PAGE_SIZE} most recent of {total} notifications.")
+        if rest:
+            st.markdown("#### Everything else")
 
     for n in rest:
         _render_notification(db, n)
+
+    if total > shown:
+        if st.button(
+            f"📥 Load {min(_PAGE_SIZE, total - shown)} older "
+            f"(showing {len(notifications)} of {total})",
+            key="notifications_load_more",
+        ):
+            st.session_state["notifications_limit"] = shown + _PAGE_SIZE
+            st.rerun()
 
 
 def _render_notification(db: Session, n) -> None:
@@ -129,16 +183,37 @@ def _render_notification(db: Session, n) -> None:
             sent_when = _to_display_tz(n.sent_at).strftime("%d %b %H:%M") if n.sent_at else ""
             meta.append(f"sent via {n.delivery_channel or 'all'} at {sent_when}")
         elif (n.attempts or 0) > 0:
-            meta.append(f"send failed {n.attempts}x")
+            # Past MAX_SEND_ATTEMPTS the delivery queue skips the row - say so
+            # instead of showing what looks like a still-retrying failure.
+            meta.append(
+                f"send failed {n.attempts}x - gave up"
+                if n.attempts >= MAX_SEND_ATTEMPTS
+                else f"send failed {n.attempts}x"
+            )
         else:
             meta.append("not sent yet")
         if n.is_read and n.read_at:
             meta.append(f"read {_to_display_tz(n.read_at).strftime('%d %b %H:%M')}")
         st.caption(" · ".join(meta))
 
+        # Alert metadata (target/stop/current price, unit-conflict details)
+        # lives in the JSON blob - show it, it was otherwise invisible.
+        if n.meta_data:
+            try:
+                details = ", ".join(f"{k}: {v}" for k, v in json.loads(n.meta_data).items())
+            except ValueError:
+                details = n.meta_data
+            st.caption(f"details: {details}")
+
         if not n.is_read:
             if st.button("Mark as read", key=f"mark_read_{n.id}"):
                 n.is_read = True
                 n.read_at = utcnow_naive()
+                db.commit()
+                st.rerun()
+        else:
+            if st.button("Mark as unread", key=f"mark_unread_{n.id}"):
+                n.is_read = False
+                n.read_at = None
                 db.commit()
                 st.rerun()

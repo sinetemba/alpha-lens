@@ -98,7 +98,18 @@ class AlphaLensUpdaterService(win32serviceutil.ServiceFramework):
             try:
                 self.updater = UpdaterService()
                 self.updater.start(mode="daemon", stop_event=self.shutdown_event)
-                break  # clean exit (stop event set) - don't restart
+                if self.shutdown_event.is_set():
+                    break  # requested stop - don't restart
+                # A clean return WITHOUT the stop event (init failure,
+                # scheduler died quietly) used to end _run while SCM still
+                # reported Running - a dead service masquerading as healthy.
+                logger.error("Updater exited without a stop request - restarting")
+                try:
+                    servicemanager.LogErrorMsg(
+                        "AlphaLens updater exited unexpectedly - restarting"
+                    )
+                except Exception:
+                    pass
             except SystemExit as exc:
                 logger.info(f"Updater service exiting (code {exc.code})")
                 if not exc.code:

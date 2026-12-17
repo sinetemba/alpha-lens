@@ -7,7 +7,9 @@ from sqlalchemy.orm import Session
 from typing import List, Dict, Optional
 from app.models.base import SessionLocal
 from app.models.news import NewsArticle
+from app.models.portfolio import PortfolioHolding
 from app.models.stock import Stock, StockPrice
+from app.models.watchlist import WatchlistItem
 from app.dashboard.utils import format_price, format_stock_label, style_price_columns, render_csv_download, render_last_fetch_caption, _to_display_tz
 from app.services.company_news import CompanyNewsService
 from datetime import datetime, timedelta, timezone
@@ -57,7 +59,11 @@ def _refresh_if_untracked_and_stale(db: Session, symbol: str) -> None:
         from app.services.data_service import DataService
         with st.spinner(f"{symbol} isn't on your watchlist or held, so it isn't updated automatically - fetching its latest prices..."):
             try:
-                DataService(db).update_historical_data(symbol)
+                # A first ingest's default is a 365-day backfill - far too
+                # slow to block a page click on. 45 days covers the recent
+                # chart and a fresh price; the daily job backfills fully if
+                # the symbol is added to the watchlist later.
+                DataService(db).update_historical_data(symbol, days=45)
                 _get_active_stocks.clear()
             except Exception as e:
                 db.rollback()
@@ -126,7 +132,7 @@ def show_company(db: Session):
             st.write(f"Industry: {stock.industry}")
 
     with col2:
-        latest_price = db.query(StockPrice).filter(
+        latest_price = db.query(StockPrice.close_price, StockPrice.volume).filter(
             StockPrice.symbol == selected_symbol
         ).order_by(StockPrice.timestamp.desc()).first()
 
@@ -185,8 +191,27 @@ def _render_manage_stocks(db: Session):
 
         pending = st.session_state.get(deactivate_key)
         if pending:
+            # Say which selected symbols the user actually uses - a held or
+            # watched stock silently freezes its prices when deactivated.
+            held = {
+                s for (s,) in db.query(PortfolioHolding.symbol).filter(
+                    PortfolioHolding.symbol.in_(list(pending))
+                ).distinct()
+            }
+            watched = {
+                s for (s,) in db.query(WatchlistItem.symbol).filter(
+                    WatchlistItem.symbol.in_(list(pending)),
+                    WatchlistItem.is_active == True,
+                ).distinct()
+            }
+            refs = []
+            if held:
+                refs.append(f"held: {', '.join(sorted(held))}")
+            if watched - held:
+                refs.append(f"watchlisted: {', '.join(sorted(watched - held))}")
+            suffix = f" ({'; '.join(refs)})" if refs else ""
             st.warning(
-                f"Deactivate {len(pending)} stock(s) ({', '.join(pending)})? "
+                f"Deactivate {len(pending)} stock(s) ({', '.join(pending)}){suffix}? "
                 "Their history is kept but the updater stops fetching them."
             )
             confirm_col, cancel_col = st.columns(2)

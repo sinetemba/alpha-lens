@@ -190,6 +190,65 @@ def test_historical_job_does_not_overlap(session_factory):
         svc._historical_lock.release()
 
 
+# --- price catch-up (_catch_up_if_stale) -----------------------------------
+
+@pytest.fixture
+def price_service(session_factory):
+    svc = UpdaterService()
+    svc._update_prices_and_news = MagicMock(return_value=True)
+    return svc
+
+
+def _price_bar(db, symbol, age):
+    """Watchlist a stock whose newest bar (and fetch) is `age` old."""
+    stock = _stock(db, symbol)
+    _watch(db, stock)
+    ts = _utcnow() - age
+    db.add(StockPrice(stock_id=stock.id, symbol=symbol, close_price=1.0,
+                      timestamp=ts, fetched_at=ts))
+    db.commit()
+
+
+def test_catch_up_fires_on_partially_stale_symbols(price_service, db):
+    """A partially-failed run (one symbol fresh, one stale) must trigger a
+    catch-up - the old max-over-all-symbols check masked it."""
+    _price_bar(db, "NPN", timedelta(hours=1))
+    _price_bar(db, "SOL", timedelta(hours=10))
+    price_service._catch_up_if_stale()
+    price_service._update_prices_and_news.assert_called_once()
+
+
+def test_catch_up_skips_when_all_symbols_fresh(price_service, db):
+    _price_bar(db, "NPN", timedelta(hours=1))
+    _price_bar(db, "SOL", timedelta(hours=2))
+    price_service._catch_up_if_stale()
+    price_service._update_prices_and_news.assert_not_called()
+
+
+def test_catch_up_fires_when_all_priced_symbols_stale(price_service, db):
+    """Post-downtime recovery: everything stale -> catch-up."""
+    _price_bar(db, "NPN", timedelta(days=3))
+    _price_bar(db, "SOL", timedelta(days=3))
+    price_service._catch_up_if_stale()
+    price_service._update_prices_and_news.assert_called_once()
+
+
+def test_catch_up_ignores_a_long_dead_feed(price_service, db):
+    """A suspended/delisted feed must not drive a catch-up every retry
+    interval - it retries on the normal schedule until the 45d deactivation."""
+    _price_bar(db, "NPN", timedelta(hours=1))
+    _price_bar(db, "SGP", timedelta(days=5))
+    price_service._catch_up_if_stale()
+    price_service._update_prices_and_news.assert_not_called()
+
+
+def test_catch_up_fires_when_nothing_was_ever_stored(price_service, db):
+    _watch(db, _stock(db, "NPN"))
+    db.commit()
+    price_service._catch_up_if_stale()
+    price_service._update_prices_and_news.assert_called_once()
+
+
 # --- backup scheduling ---------------------------------------------------
 
 def test_backup_if_due_is_throttled(session_factory, monkeypatch):
@@ -315,7 +374,11 @@ def test_job_skips_when_another_process_holds_lock(isolated_job_lock, session_fa
 
         assert svc._update_prices_and_news() is False
         data_service.update_stock_prices.assert_not_called()
-        assert db.query(UpdaterRun).count() == 0
+        # A lock-skipped job still leaves a heartbeat - an invisible skip
+        # looks identical to a healthy schedule on the staleness banner.
+        run = db.query(UpdaterRun).filter_by(job_name="price_news_update").one()
+        assert run.success is False
+        assert "skipped" in run.detail
     finally:
         other.release()
 

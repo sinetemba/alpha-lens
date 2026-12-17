@@ -66,6 +66,12 @@ except Exception as e:
         "Database initialization failed - the app cannot start. "
         f"Error: {e}. Check the log file for details."
     )
+    # cache_resource caches the raised exception too, so a transient job-lock
+    # timeout would re-raise on every reload until the process restarts. A
+    # manual retry clears it once the updater's job has finished.
+    if st.button("Retry initialization"):
+        _init_database_once.clear()
+        st.rerun()
     st.stop()
 
 # Background data fetching is handled entirely by the headless updater

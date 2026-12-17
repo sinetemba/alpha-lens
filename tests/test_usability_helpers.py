@@ -59,6 +59,15 @@ def test_match_symbols_survives_failed_remote_search(db_session):
     assert list(match_symbols(db_session, "capitec", remote=None)) == ["CPI"]
 
 
+def test_match_symbols_strips_the_yahoo_jo_suffix(db_session):
+    """".JO" is Yahoo's exchange suffix, not part of the ticker - typing
+    SOL.JO used to yield 'No JSE listings match'."""
+    db_session.add(Stock(symbol="SOL", name="Sasol Limited"))
+    db_session.commit()
+    assert list(match_symbols(db_session, "SOL.JO", remote=[])) == ["SOL"]
+    assert list(match_symbols(db_session, "sol.jo", remote=[])) == ["SOL"]
+
+
 def test_search_jse_keeps_only_jse_listings(monkeypatch):
     quotes = [
         {"symbol": "SSL", "exchange": "NYQ", "shortname": "Sasol Ltd."},
@@ -239,3 +248,126 @@ def test_style_watchlist_row_uses_to_target_pct():
     none = _style_watchlist_row(pd.Series({"To Target %": float("nan"), "Gain/Loss": 1.0}))
     assert "darkgreen" in hit[0] and "darkgreen" in above[0]
     assert "#dcfce7" in below[0] and "#dcfce7" in none[0]
+
+
+# --- cents guard / alert-level checks (watchlist add & edit) ---------------
+
+def test_cents_guard_converts_only_clear_cents_figures():
+    from app.dashboard.watchlist import _cents_guard_prices
+
+    # "5400" / "4000" for a R54 stock: ~100x -> cents.
+    values, converted = _cents_guard_prices(
+        {"Target Price": 5400.0, "Stop Loss": 4000.0, "Purchase Price": 0.0}, 54.0)
+    assert values["Target Price"] == 54.0 and values["Stop Loss"] == 40.0
+    assert converted == ["Target Price", "Stop Loss"]
+
+    # A legitimate R20 target on a R0.85 penny share (23x) must NOT divide -
+    # that was the old 20x threshold's false positive.
+    values, converted = _cents_guard_prices({"Target Price": 20.0}, 0.85)
+    assert values["Target Price"] == 20.0 and converted == []
+
+    # No reference close (new symbol): nothing to compare, leave alone.
+    values, converted = _cents_guard_prices({"Target Price": 5400.0}, None)
+    assert values["Target Price"] == 5400.0 and converted == []
+
+
+def test_crossed_level_notes_flag_instant_alerts():
+    from app.dashboard.watchlist import _crossed_level_notes
+
+    notes = _crossed_level_notes({"target_price": 50.0, "stop_loss": 100.0}, 54.0)
+    assert notes == ["target is already at/below the current price",
+                     "stop loss is already at/above the current price"]
+    assert _crossed_level_notes({"target_price": 60.0, "stop_loss": 40.0}, 54.0) == []
+    assert _crossed_level_notes({"target_price": 50.0, "stop_loss": 100.0}, None) == []
+
+
+def test_row_current_price_prefers_market_close_over_holding():
+    from app.dashboard.watchlist import _row_current_price
+
+    latest = SimpleNamespace(close_price=54.0)
+    holding = SimpleNamespace(current_price=60.0)
+    assert _row_current_price(latest, holding) == 54.0
+    assert _row_current_price(None, holding) == 60.0
+    assert _row_current_price(latest, None) == 54.0
+    assert _row_current_price(None, None) is None
+    # A price row with a NULL close still falls back to the holding price.
+    assert _row_current_price(SimpleNamespace(close_price=None), holding) == 60.0
+
+
+def test_alert_summary_lists_armed_alerts():
+    from app.dashboard.watchlist import _alert_summary
+
+    item = SimpleNamespace(target_price=54.0, stop_loss=40.0,
+                           notify_price_increase=True, notify_price_decrease=False,
+                           price_change_threshold=7.5, notify_news=True)
+    assert _alert_summary(item) == "🎯R54 · 🛑R40 · 🔔±7.5% · 📰"
+    quiet = SimpleNamespace(target_price=None, stop_loss=None,
+                            notify_price_increase=False, notify_price_decrease=False,
+                            price_change_threshold=5.0, notify_news=False)
+    assert _alert_summary(quiet) == ""
+
+
+def test_style_watchlist_row_stop_breach_outranks_target_hit():
+    """A breached stop loss renders dark red even when the row also sits
+    at/above target - the actionable state wins."""
+    from app.dashboard.watchlist import _style_watchlist_row
+
+    breached = _style_watchlist_row(pd.Series({"_below_stop": True, "To Target %": 12.0}))
+    assert "#7f1d1d" in breached[0]
+    hit = _style_watchlist_row(pd.Series({"_below_stop": False, "To Target %": 0.0}))
+    assert "darkgreen" in hit[0]
+
+
+def test_sessions_since_last_trade_counts_jse_sessions():
+    from app.dashboard.watchlist import _sessions_since_last_trade
+
+    # Friday's close -> Monday is 1 session old, not 3 calendar days.
+    assert _sessions_since_last_trade(
+        SimpleNamespace(timestamp=datetime(2026, 11, 20)), market_day=date(2026, 11, 23)) == 1
+    # >5 sessions stale -> the ⏸ marker threshold (STALE_SESSIONS = 5).
+    assert _sessions_since_last_trade(
+        SimpleNamespace(timestamp=datetime(2026, 11, 13)), market_day=date(2026, 11, 23)) == 6
+    assert _sessions_since_last_trade(None) is None
+    assert _sessions_since_last_trade(SimpleNamespace(timestamp=None)) is None
+
+
+def test_edit_watchlist_item_updates_price_and_news_flag(db_session):
+    from app.dashboard.watchlist import _edit_watchlist_item
+    from app.models.watchlist import WatchlistItem
+
+    stock = Stock(symbol="NPN", name="Naspers", is_active=True)
+    db_session.add(stock)
+    db_session.flush()
+    db_session.add(WatchlistItem(stock_id=stock.id, symbol="NPN",
+                                 target_price=700.0, notify_news=True))
+    db_session.commit()
+
+    assert _edit_watchlist_item(
+        db_session, "NPN", 800.0, 500.0, 620.0, notes="took profit", notify_news=False)
+    item = db_session.query(WatchlistItem).one()
+    assert (item.target_price, item.stop_loss, item.purchase_price) == (800.0, 500.0, 620.0)
+    assert item.notify_news is False and item.notes == "took profit"
+
+    # Missing item -> False, no silent success.
+    assert _edit_watchlist_item(db_session, "MISSING", 1.0, 1.0) is False
+
+
+# --- per-row currency symbols ---------------------------------------------
+
+def test_format_price_cell_uses_the_given_currency_symbol():
+    from app.dashboard.utils import format_price_cell, currency_symbol
+    assert format_price_cell(1.23, symbol="$") == "$ 1.23"
+    assert format_price_cell(0.0525, symbol="R") == "R 0.0525"
+    assert currency_symbol("USD") == "$"
+    assert currency_symbol("ZAR") == "R"
+    assert currency_symbol("PLN") == "PLN"  # unknown codes print as-is
+    assert currency_symbol(None) == "R"
+
+
+def test_style_price_columns_applies_per_row_currency():
+    from app.dashboard.utils import style_price_columns
+    df = pd.DataFrame({"Amount": [1.23, 6.10], "Currency": ["USD", "ZAR"]})
+    text = style_price_columns(
+        df.style, df, price_cols=("Amount",), currencies="Currency",
+    ).to_string()
+    assert "$ 1.23" in text and "R 6.10" in text

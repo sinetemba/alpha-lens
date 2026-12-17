@@ -1,16 +1,20 @@
+import re
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 from typing import Optional
 from loguru import logger
 
 from app.collectors.yfinance import YFinanceCollector
+from app.config.settings import settings
 from app.dashboard.company import _get_company_news
 from app.dashboard.utils import format_price, format_stock_label, style_price_columns, _to_display_tz, render_last_fetch_caption
+from app.models.base import utcnow_naive
 from app.models.news import NewsArticle
+from app.models.portfolio import PortfolioHolding
 from app.models.stock import Stock
 from app.models.watchlist import WatchlistItem
 # The scan itself is Streamlit-free (the updater's near-52w-low alerts run it
@@ -20,7 +24,6 @@ from app.services.penny_scan import (
     JSE_PENNY_CANDIDATES,
     LIQUIDITY_WINDOW,
     MIN_HISTORY_ROWS,
-    PENNY_PRICE_LIMIT,
     STALE_SESSIONS,
     VOLUME_FALL_RATIO,
     VOLUME_RISE_RATIO,
@@ -28,29 +31,136 @@ from app.services.penny_scan import (
     held_jse_symbols,
     is_dormant,
     is_stale,
+    load_scan_snapshot,
+    save_scan_snapshot,
     scan_penny_stocks,
     scannable_db_stocks,
 )
 
 TOP_N = 20
 SCAN_TTL_SECONDS = 1800
+# Snapshot freshness: the updater scans once a day after close, so a weekend
+# read still serves Friday's scan (markets were shut anyway) instead of
+# paying a ~20s Yahoo download for identical data.
+SCAN_SNAPSHOT_MAX_AGE = timedelta(hours=48)
 PROJECTION_DAYS = 30
 FUNDAMENTALS_TTL_SECONDS = 6 * 3600
+# Failures cache briefly so a Yahoo outage isn't re-charged on every rerun;
+# successes still ride the 6h cache above.
+FUNDAMENTALS_FAILURE_TTL_SECONDS = 600
 # Daily % move that alerts for stocks added to the watchlist from this page.
 # Penny stocks routinely move 5% a day; 10% keeps the alerts meaningful.
 WATCHLIST_MOVE_THRESHOLD = 10.0
 
+# --- Top-picks composite -------------------------------------------------
+# Scan score + setup + stored-news sentiment + profitability + a live SENS
+# check. A suspension/delisting headline hard-excludes a candidate - you
+# can't trade out of a suspended share.
+PICK_COUNT = 3
+PICK_FINALISTS = 8
+_NEWS_LOOKBACK_DAYS = 90
+
+
+def _kw_pattern(terms: tuple) -> re.Pattern:
+    """Word-start-boundary matcher - 'approv' must not match 'disapproved'."""
+    return re.compile(r"\b(?:" + "|".join(terms) + r")", re.IGNORECASE)
+
+
+_BLOCK_RE = _kw_pattern((
+    "suspension", "business rescue", "liquidation",
+    "winding-up", "winding up", "delisting", "sequestrat",
+))
+# A blocking word in a RESOLVING headline is good news, not a disqualifier:
+# "suspension lifted", "exits business rescue", "liquidation order withdrawn".
+_BLOCK_EXEMPT_RE = re.compile(
+    r"\b(?:lift(?:ed|ing)?|resum\w+|withdraw\w*|terminat\w+|exits?)\b", re.IGNORECASE
+)
+_NEG_RE = _kw_pattern((
+    "impairment", "write-down", "writedown", "default",
+    "retrench", "profit warning", "going concern",
+))
+_POS_RE = _kw_pattern((
+    "contract", "acquisi", "offtake", "approv",
+    # bare "record" counts "record loss/fine" as good news - require what it was.
+    r"record\s+(?:sales|output|production|profit|earnings|results|revenue)",
+    "dividend", "expansion", "resumption", "award",
+    "joint venture", "partner", "order book",
+))
+
+
+def _headline_blocked(text: str) -> bool:
+    """Suspension-type headline that isn't announcing the block being lifted."""
+    return bool(_BLOCK_RE.search(text)) and not _BLOCK_EXEMPT_RE.search(text)
+
+
+_SETUP_BONUS = {
+    "Recovery · long": 10,
+    "Bounce · short": 6,
+    "Trend · mid": 6,
+    "Watch": 0,
+    "Weak": -10,
+    "Extended": -15,
+}
+
+# (row key, descending) - missing values sort last either way.
+_SORT_OPTIONS = {
+    "Potential": ("score", True),
+    "Day %": ("day_change", True),
+    "Above Low %": ("off_low", True),
+    "Traded R/day": ("traded_value", True),
+    "3m %": ("mom_3m", True),
+    "RSI (oversold first)": ("rsi", False),
+    "Price (cheapest first)": ("price", False),
+}
+_SHOW_OPTIONS = {f"Top {TOP_N}": TOP_N, "Top 50": 50, "All": None}
+
+
+def _sort_rows(rows: list, sort_label: str) -> list:
+    """Order the grid rows; None-valued metrics always sink to the bottom."""
+    key, desc = _SORT_OPTIONS[sort_label]
+    missing_last = float("-inf") if desc else float("inf")
+    return sorted(
+        rows,
+        key=lambda r: r[key] if r.get(key) is not None else missing_last,
+        reverse=desc,
+    )
+
+
+def _penny_scan(db: Session, extra_symbols: tuple, force_live: bool = False) -> tuple:
+    """Serve the updater's stored scan snapshot when fresh; live-scan otherwise.
+
+    A successful live scan replaces the snapshot, so the next page load (and
+    other sessions) skip the download too. Symbols added since the snapshot
+    just aren't in it until the next scan - same as missing for one cycle.
+    """
+    if not force_live:
+        snap = load_scan_snapshot(db)
+        if snap is not None:
+            results, scanned_at, missing = snap
+            if scanned_at is not None and datetime.now(timezone.utc) - scanned_at <= SCAN_SNAPSHOT_MAX_AGE:
+                return results, scanned_at, None, missing
+    with st.spinner("Scanning JSE penny stocks via Yahoo Finance..."):
+        results, scanned_at, scan_error, missing = _scan_penny_stocks(extra_symbols)
+    if scan_error is None:
+        save_scan_snapshot(db, results, scanned_at, missing)
+    return results, scanned_at, scan_error, missing
+
 
 def show_penny_stocks(db: Session):
     """Display the JSE penny stock screener page."""
-    st.header("💰 Penny Stocks")
+    st.header("🪙 Penny Stocks")
     st.markdown(
-        f"Top {TOP_N} JSE shares trading below **R {PENNY_PRICE_LIMIT:.2f}**, ranked by a "
+        f"JSE shares trading below **R {settings.penny_price_limit:.2f}**, ranked by a "
         "heuristic potential score (momentum, trend, RSI, volume), penalised for thin trading. "
-        "Select a row to see details below the grid."
+        "Select a row to see details above the grid."
     )
     st.caption("⚠️ Screening is heuristic and speculative — not financial advice.")
     render_last_fetch_caption(db)
+
+    if not settings.yfinance_enabled:
+        # Same gate as run_near_low_alerts - the scan is Yahoo-only.
+        st.info("Yahoo Finance is disabled (YFINANCE_ENABLED=false) - the penny scan depends on it, so there is nothing to screen.")
+        return
 
     # Feedback from the post-add rerun (Add to Watchlist below): messages
     # rendered in the same run as st.rerun() are discarded.
@@ -60,12 +170,13 @@ def show_penny_stocks(db: Session):
         getattr(st, level)(message)
 
     # Symbols actually held get a ★ in the Stock column and are never hidden
-    # by the dormant filter.
-    held_symbols = held_jse_symbols(db)
-    db_stocks = scannable_db_stocks(db)
+    # by the dormant filter. One holdings query feeds both stock sets.
+    holdings = db.query(PortfolioHolding.symbol, PortfolioHolding.account_type).all()
+    held_symbols = held_jse_symbols(db, holdings)
+    db_stocks = scannable_db_stocks(db, holdings)
     extra_symbols = extra_scan_symbols(db_stocks)
 
-    toggle_col, rescan_col = st.columns([3, 1])
+    toggle_col, sort_col, show_col, rescan_col = st.columns([2, 2, 1, 1])
     with toggle_col:
         hide_dormant = st.toggle(
             "Hide dormant stocks", value=True, key="penny_hide_dormant",
@@ -75,13 +186,23 @@ def show_penny_stocks(db: Session):
                 "Shares you hold are always shown."
             ),
         )
+    with sort_col:
+        sort_label = st.selectbox(
+            "Sort by", list(_SORT_OPTIONS), key="penny_sort",
+            help="Default Potential ranks by the composite scan score.",
+        )
+    with show_col:
+        show_label = st.selectbox("Rows", list(_SHOW_OPTIONS), key="penny_rows")
     with rescan_col:
-        if st.button("🔄 Rescan", key="penny_rescan"):
-            _scan_penny_stocks.clear()
-            st.rerun()
+        rescan = st.button(
+            "🔄 Rescan", key="penny_rescan",
+            help="Re-download live prices from Yahoo Finance now "
+                 "(the page normally serves the updater's daily scan).",
+        )
+    if rescan:
+        _scan_penny_stocks.clear()
 
-    with st.spinner("Scanning JSE penny stocks via Yahoo Finance..."):
-        results, scanned_at, scan_error, missing = _scan_penny_stocks(extra_symbols)
+    results, scanned_at, scan_error, missing = _penny_scan(db, extra_symbols, force_live=rescan)
 
     for row in results:
         row["name"] = db_stocks.get(row["symbol"]) or JSE_PENNY_CANDIDATES.get(row["symbol"]) or row["symbol"]
@@ -96,7 +217,14 @@ def show_penny_stocks(db: Session):
         return
 
     if not results:
-        st.info("No JSE shares currently trading below the threshold were found.")
+        if missing:
+            st.info(
+                f"No shares qualified this scan, and {len(missing)} symbols returned "
+                "no usable data - that usually means a feed outage, not a quiet "
+                "market. Try **Rescan**, or wait for the next scheduled scan."
+            )
+        else:
+            st.info("No JSE shares currently trading below the threshold were found.")
         return
 
     visible = results
@@ -112,7 +240,16 @@ def show_penny_stocks(db: Session):
             f"(no trades on {DORMANT_ZERO_DAYS}+ of the last {LIQUIDITY_WINDOW} sessions)."
         )
 
-    top = visible[:TOP_N]
+    _render_top_picks(db, results, held_symbols)
+
+    visible = _sort_rows(visible, sort_label)
+    limit = _SHOW_OPTIONS[show_label]
+    top = visible[:limit] if limit is not None else visible
+
+    # Detail panel renders into this slot, which sits ABOVE the grid - the
+    # rerun after a row click lands the user at the top of the page, so the
+    # detail must be reachable without scrolling past 20+ rows.
+    detail_slot = st.container()
     grid_df = pd.DataFrame([{
         "Stock": ("★ " if r["symbol"] in held_symbols else "")
         + ("⏸ " if is_stale(r) else "")
@@ -138,8 +275,8 @@ def show_penny_stocks(db: Session):
         hide_index=True,
         on_select="rerun",
         selection_mode="single-row",
-        # Selection is a row index into `top`; a key per filter state stops a
-        # selection made before toggling from pointing at a different stock.
+        # Row index into `top`; a key per filter state plus the symbol-bound
+        # resolution below keeps a stale index from pointing at another stock.
         key=f"penny_stock_grid_{'active' if hide_dormant else 'all'}",
         column_config={
             "Stock": st.column_config.TextColumn(
@@ -186,7 +323,8 @@ def show_penny_stocks(db: Session):
             ),
             "3m %": st.column_config.NumberColumn(
                 "3m %", format="%+.1f%%",
-                help="3-month price momentum (change vs ~63 trading days ago)",
+                help="3-month price momentum (change vs ~63 trading days ago). "
+                     "Blank = under ~3 months of history",
             ),
             "Traded/day": st.column_config.NumberColumn(
                 "Traded R/day", format="compact",
@@ -211,9 +349,22 @@ def show_penny_stocks(db: Session):
             "the last close, not a live quote."
         )
 
+    # Bind the selection to a SYMBOL, not a row index: st.dataframe reports
+    # row positions, so after a re-sort or rescan a stored index would point
+    # at a different stock. `prev_order` is the order the user saw when they
+    # clicked; resolve through it, then save this run's order for next time.
+    prev_order = st.session_state.get("penny_grid_order") or []
+    st.session_state["penny_grid_order"] = [r["symbol"] for r in top]
     selected_rows = event.selection.rows if event else []
+    selected = None
     if selected_rows:
-        _render_penny_detail(db, top[selected_rows[0]])
+        idx = selected_rows[0]
+        symbol = (prev_order[idx] if idx < len(prev_order)
+                  else top[idx]["symbol"] if idx < len(top) else None)
+        selected = next((r for r in results if r["symbol"] == symbol), None)
+    if selected is not None:
+        with detail_slot:
+            _render_penny_detail(db, selected)
     else:
         st.caption("Click a row to view projections, influences and news.")
 
@@ -228,6 +379,194 @@ def _coverage_text(requested: int, missing: list, shown: int = 8) -> str:
         more = f" +{len(missing) - shown} more" if len(missing) > shown else ""
         text += f" (no data: {names}{more})"
     return text
+
+
+# --- Top picks -----------------------------------------------------------
+
+
+def _pick_news_map(db: Session, symbols: list) -> dict:
+    """{symbol: (positive, negative, blocked)} from stored news headlines.
+
+    One grouped query over the last _NEWS_LOOKBACK_DAYS of articles tagged
+    with a candidate's symbol - keyword sentiment, deliberately blunt:
+    a couple of points per positive headline, more per negative (risk words
+    win when both appear), and a suspension-type headline excludes the
+    stock outright unless it announces the block being lifted.
+    """
+    if not symbols:
+        return {}
+    cutoff = utcnow_naive() - timedelta(days=_NEWS_LOOKBACK_DAYS)
+    rows = db.query(NewsArticle.stock_symbol, NewsArticle.title).filter(
+        NewsArticle.stock_symbol.in_(symbols),
+        NewsArticle.published_at >= cutoff,
+    ).all()
+    out = {}
+    for symbol, title in rows:
+        text = title or ""
+        pos, neg, blocked = out.get(symbol, (0, 0, False))
+        if _headline_blocked(text):
+            blocked = True
+        elif _NEG_RE.search(text):
+            neg += 1
+        elif _POS_RE.search(text):
+            pos += 1
+        out[symbol] = (pos, neg, blocked)
+    return out
+
+
+def _pick_base_score(row: dict, news) -> tuple:
+    """(composite, blocked): scan score + setup bonus + news sentiment."""
+    pos, neg, blocked = news.get(row["symbol"], (0, 0, False))
+    adj = _SETUP_BONUS.get(row.get("setup"), 0)
+    adj += min(pos * 2, 8) - min(neg * 5, 15)
+    return max(0, min(120, row["score"] + adj)), blocked
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _pick_sources(symbol: str) -> tuple[Optional[dict], dict]:
+    """(fundamentals, SENS) for one finalist - cached INCLUDING failures.
+
+    A Moneyweb/Yahoo outage used to re-charge every widget rerun the full
+    blocking cost (exceptions aren't st.cache_data-cached); 10 minutes is
+    short enough to retry a real outage soon without pinning it.
+    """
+    try:
+        fund = _fetch_yahoo_fundamentals(symbol)
+    except Exception:
+        fund = None
+    try:
+        sens = _pick_sens(symbol)
+    except Exception:
+        # Moneyweb down = no opinion, not a disqualifier.
+        sens = {"blocked": False, "headline": None}
+    return fund, sens
+
+
+@st.cache_data(ttl=SCAN_TTL_SECONDS, show_spinner=False)
+def _pick_sens(symbol: str) -> dict:
+    """Latest SENS check for one candidate via Moneyweb's public company page.
+
+    {"blocked": bool, "headline": str|None} - one request per symbol, only
+    made for the top finalists. Exceptions aren't st.cache_data-cached, so
+    an outage isn't pinned for the TTL.
+    """
+    from app.collectors.moneyweb import MoneywebCollector
+    rows = MoneywebCollector().get_company_sens(symbol)
+    if not rows:
+        return {"blocked": False, "headline": None}
+    for r in rows:
+        head = (r.get("headline") or "").strip()
+        if _headline_blocked(head):
+            return {"blocked": True, "headline": head}
+    return {"blocked": False, "headline": rows[0].get("headline")}
+
+
+def _pick_reasons(row: dict, news, sens: dict, fund: Optional[dict]) -> list:
+    """Short 'why this pick' bullets for the card."""
+    pos, neg, _ = news or (0, 0, False)
+    reasons = [f"Setup: {row.get('setup') or 'Watch'}"]
+    if row.get("rsi") is not None:
+        reasons.append(f"RSI {row['rsi']:.0f}")
+    if row.get("mom_3m") is not None:
+        reasons.append(f"3m momentum {row['mom_3m']:+.0f}%")
+    if row.get("off_low") is not None:
+        reasons.append(f"{row['off_low']:+.0f}% above the 52-week low")
+    if row.get("traded_value"):
+        reasons.append(f"R{row['traded_value']:,.0f} median/day - tradable")
+    if row.get("div_yield"):
+        reasons.append(f"~{row['div_yield']:.1f}% trailing dividend yield")
+    if pos:
+        reasons.append(f"{pos} positive stored headline(s), {_NEWS_LOOKBACK_DAYS}d")
+    if neg:
+        reasons.append(f"{neg} negative stored headline(s), {_NEWS_LOOKBACK_DAYS}d")
+    if fund:
+        eps = fund.get("trailingEps")
+        if isinstance(eps, (int, float)) and not isinstance(eps, bool) and eps > 0:
+            pe = fund.get("trailingPE")
+            tail = f" (P/E ~{float(pe):.0f})" if _positive(pe) else ""
+            reasons.append(f"Profitable{tail}")
+        elif fund.get("marketCap"):
+            cap = fund["marketCap"]
+            reasons.append(f"Loss-making or no EPS · ~R{cap / 1e6:,.0f}m cap")
+    if sens.get("headline"):
+        reasons.append(f"Latest SENS: {sens['headline'][:90]}")
+    return reasons
+
+
+def _render_top_picks(db: Session, results: list, held_symbols) -> None:
+    """'Top 3 picks' cards above the screener table.
+
+    Eligibility = the scan's own tradability rules (never dormant, never
+    stale - a pick you can't trade or that hasn't printed in days is no
+    pick), minus anything with a suspension-type headline. Scoring =
+    the scan's potential score plus setup, stored-news sentiment and a
+    profitability bonus from Yahoo fundamentals; finalists get a live
+    Moneyweb SENS check before they're crowned.
+    """
+    eligible = [r for r in results if not is_dormant(r) and not is_stale(r)]
+    if not eligible:
+        return
+    news = _pick_news_map(db, [r["symbol"] for r in eligible])
+    scored = []
+    for r in eligible:
+        composite, blocked = _pick_base_score(r, news)
+        if not blocked:
+            scored.append((composite, r))
+    scored.sort(key=lambda t: t[0], reverse=True)
+    scored = scored[:PICK_FINALISTS]
+    if not scored:
+        return
+
+    finalists = []
+    with st.spinner("Scoring top candidates (news, SENS, fundamentals)..."):
+        # 8 finalists x 2 blocking calls was up to 16 SEQUENTIAL network
+        # requests in render - fetch per-symbol (fundamentals + SENS) in
+        # parallel; failures ride a 10-min cache so an outage isn't re-paid.
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            sources = list(pool.map(
+                lambda t: _pick_sources(t[1]["symbol"]), scored
+            ))
+        for (composite, r), (fund, sens) in zip(scored, sources):
+            eps = fund.get("trailingEps") if fund else None
+            profitable = (
+                isinstance(eps, (int, float)) and not isinstance(eps, bool)
+                and eps > 0
+            )
+            finalists.append((composite + (8 if profitable else 0), r, fund, sens))
+    finalists.sort(key=lambda t: t[0], reverse=True)
+    picks = [(t, r, f, s) for t, r, f, s in finalists if not s["blocked"]][:PICK_COUNT]
+    if not picks:
+        return
+
+    st.markdown("#### 🏆 Top picks")
+    st.caption(
+        "Composite of the scan's potential score, setup, stored-news "
+        "sentiment, profitability and a live SENS check. Highly speculative "
+        "- not financial advice."
+    )
+    medals = ["🥇", "🥈", "🥉"]
+    for idx, (col, (total, r, fund, sens)) in enumerate(zip(st.columns(PICK_COUNT), picks)):
+        with col.container(border=True):
+            held_tag = " ★" if r["symbol"] in held_symbols else ""
+            label = format_stock_label(r["symbol"], r.get("name"))
+            st.markdown(f"**{medals[idx]} {label}**{held_tag}")
+            st.metric(
+                "Conviction",
+                f"{min(total, 100):.0f}/100",
+                f"scan {r['score']} + signals {total - r['score']:+.0f}",
+            )
+            st.markdown(
+                f"**{r.get('setup')}** · {format_price(r['price'])} · "
+                f"{r['off_low']:+.0f}% off 52w low"
+            )
+            for reason in _pick_reasons(r, news.get(r["symbol"]), sens, fund):
+                st.markdown(f"- {reason}")
+            st.link_button(
+                "MoneyWeb",
+                f"https://www.moneyweb.co.za/tools-and-data/click-a-company/{r['symbol']}/",
+            )
+    st.markdown("---")
 
 
 @st.cache_data(ttl=SCAN_TTL_SECONDS, show_spinner=False)
@@ -253,7 +592,7 @@ def _render_penny_detail(db: Session, row: dict):
         col1.metric("Last Traded", format_price(row["price"]), f"on {last_text}", delta_color="off")
     col2.metric("52w Low", format_price(row["low_52w"]))
     col3.metric("52w High", format_price(row["high_52w"]))
-    col4.metric("3m Momentum", f"{row['mom_3m']:+.1f}%")
+    col4.metric("3m Momentum", f"{row['mom_3m']:+.1f}%" if row["mom_3m"] is not None else "n/a")
     col5.metric("Potential Score", f"{row['score']}/100")
 
     _render_fundamentals(db, row)
@@ -416,6 +755,21 @@ def _fetch_yahoo_fundamentals(symbol: str) -> dict:
     }
 
 
+@st.cache_data(ttl=FUNDAMENTALS_FAILURE_TTL_SECONDS, show_spinner=False)
+def _fundamentals_or_empty(symbol: str) -> dict:
+    """_fetch_yahoo_fundamentals with failures cached for 10 min.
+
+    The inner 6h cache only stores successes (exceptions aren't cached), so
+    without this wrapper every rerun during a Yahoo outage re-paid the full
+    blocking call - the same policy _pick_sources uses for the finalists.
+    """
+    try:
+        return _fetch_yahoo_fundamentals(symbol)
+    except Exception as e:
+        logger.warning(f"Penny stock fundamentals unavailable for {symbol}: {e}")
+        return {}
+
+
 def _positive(value) -> Optional[float]:
     """value as a float if it is a real positive number, else None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -468,13 +822,9 @@ def _format_rand_compact(value: Optional[float]) -> str:
 def _render_fundamentals(db: Session, row: dict):
     """Market cap / P/E / P/B / dividend yield for the selected stock."""
     symbol = row["symbol"]
-    failed = False
     with st.spinner("Loading fundamentals..."):
-        try:
-            yahoo = _fetch_yahoo_fundamentals(symbol)
-        except Exception as e:
-            logger.warning(f"Penny stock fundamentals unavailable for {symbol}: {e}")
-            yahoo, failed = {}, True
+        yahoo = _fundamentals_or_empty(symbol)
+    failed = not yahoo
     stock = db.query(Stock).filter(Stock.symbol == symbol).first()
     f = _build_fundamentals(yahoo, stock, row["price"], row.get("div_yield"))
 
@@ -537,10 +887,11 @@ def _influences(row: dict) -> list:
         f"{row['off_low']:.0f}% above its 52-week low"
     )
 
-    if row["mom_3m"] > 0:
-        influences.append(f"Positive 3-month momentum ({row['mom_3m']:+.1f}%)")
-    else:
-        influences.append(f"Negative 3-month momentum ({row['mom_3m']:+.1f}%)")
+    if row["mom_3m"] is not None:
+        if row["mom_3m"] > 0:
+            influences.append(f"Positive 3-month momentum ({row['mom_3m']:+.1f}%)")
+        else:
+            influences.append(f"Negative 3-month momentum ({row['mom_3m']:+.1f}%)")
 
     sessions = row.get("sessions_since_trade", 0)
     if sessions is None:

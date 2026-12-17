@@ -90,6 +90,10 @@ class Settings(BaseSettings):
     # share closes within this % of its 52-week low.
     penny_low_alert_enabled: bool = Field(default=True, alias="PENNY_LOW_ALERT_ENABLED")
     penny_low_alert_pct: float = Field(default=10.0, alias="PENNY_LOW_ALERT_PCT")
+    # Penny-stock screen cutoff (Rand). The curated candidate list was probed
+    # for <R10 names, so values up to ~10 still have coverage; above that the
+    # list needs re-probing (services/penny_scan.JSE_PENNY_CANDIDATES).
+    penny_price_limit: float = Field(default=5.00, alias="PENNY_PRICE_LIMIT")
 
     # Streamlit Configuration
     streamlit_server_port: int = Field(default=8501, alias="STREAMLIT_SERVER_PORT")

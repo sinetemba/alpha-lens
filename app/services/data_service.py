@@ -1,5 +1,7 @@
 import pandas as pd
+import time
 from sqlalchemy import func, case
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, load_only
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -67,6 +69,10 @@ class DataService:
         # daily_historical run detail instead of being silently swallowed.
         self.last_failed_dividend_symbols: List[str] = []
 
+    # Total wall-clock the batch history job may spend on Twelve Data before
+    # the remaining symbols fall through to Yahoo (see its call site).
+    TD_HISTORY_TIME_BUDGET = 180.0
+
     def update_stock_prices(self, symbols: List[str]) -> int:
         """Update stock prices for the given symbols.
 
@@ -87,8 +93,35 @@ class DataService:
             except Exception as e:
                 logger.error(f"Error fetching Twelve Data quote batch {chunk}: {e}")
 
-        # Batch the Yahoo Finance fallback for everything Twelve Data missed.
-        missing = [s for s in symbols if s not in quotes]
+        # First pass: Twelve Data saves. A quote that fails the save-time
+        # guardrails (implausible close) must still get the Yahoo fallback -
+        # it used to land in last_failed_symbols with Yahoo never tried.
+        updated_count = 0
+        self.last_failed_symbols = []
+        td_rejected: List[str] = []
+        for symbol in symbols:
+            quote = quotes.get(symbol)
+            if not quote:
+                continue
+            try:
+                if self._save_price_from_quote(symbol, quote):
+                    self.db.commit()
+                    self._update_technical_indicators(symbol, tail=10)
+                    self.db.commit()
+                    updated_count += 1
+                    logger.info(f"Updated price for {symbol} using Twelve Data")
+                else:
+                    # Fetch succeeded but the save was rejected (e.g. invalid
+                    # close) - already logged inside _save_price_from_quote.
+                    td_rejected.append(symbol)
+            except Exception as e:
+                td_rejected.append(symbol)
+                logger.error(f"Error saving Twelve Data price for {symbol}: {e}")
+                self.db.rollback()
+
+        # Batch the Yahoo Finance fallback for everything Twelve Data missed
+        # or rejected at save time.
+        missing = [s for s in symbols if s not in quotes] + td_rejected
         history: Dict[str, pd.DataFrame] = {}
         if missing:
             logger.info(f"{len(missing)} symbols unresolved by Twelve Data; trying Yahoo Finance")
@@ -97,31 +130,23 @@ class DataService:
             except Exception as e:
                 logger.error(f"Yahoo Finance batch fallback failed: {e}")
 
-        updated_count = 0
-        self.last_failed_symbols = []
-
-        for symbol in symbols:
-            quote = quotes.get(symbol)
+        for symbol in missing:
             hist = history.get(symbol)
             try:
-                if quote and self._save_price_from_quote(symbol, quote):
-                    self.db.commit()
-                    self._update_technical_indicators(symbol, tail=10)
-                    self.db.commit()
-                    updated_count += 1
-                    logger.info(f"Updated price for {symbol} using Twelve Data")
-                elif hist is not None and not hist.empty and self._save_recent_bars(symbol, hist):
+                if hist is not None and not hist.empty and self._save_recent_bars(symbol, hist):
                     self.db.commit()
                     self._update_technical_indicators(symbol, tail=10)
                     self.db.commit()
                     updated_count += 1
                     logger.info(f"Updated price for {symbol} using Yahoo Finance")
-                elif not quote and (hist is None or hist.empty):
-                    self.last_failed_symbols.append(symbol)
-                    logger.error(f"Failed to get price for {symbol} from both sources")
                 else:
-                    # Fetch succeeded but the save was rejected (e.g. invalid close) - already logged.
                     self.last_failed_symbols.append(symbol)
+                    if symbol in td_rejected:
+                        logger.error(
+                            f"{symbol}: Twelve Data quote rejected and Yahoo returned nothing usable"
+                        )
+                    else:
+                        logger.error(f"Failed to get price for {symbol} from both sources")
             except Exception as e:
                 self.last_failed_symbols.append(symbol)
                 logger.error(f"Error saving price for {symbol}: {e}")
@@ -305,6 +330,72 @@ class DataService:
             if value is not None:
                 record[key] = value * factor
 
+    def _anchor_new_series_units(self, symbol: str, ordered: list, records_by_ts: dict) -> None:
+        """Sanity-anchor a batch that has no stored reference bar.
+
+        jse_units assumes the latest stretch of a Yahoo .JO series is cents;
+        a series served entirely in Rand whose minimum is >= ~R1 passes the
+        1c test and lands 100x LOW (new listings, short frames), and a
+        dividend-adjusted cents series can dip below 1c and land 100x HIGH.
+        With no stored bar before the batch, the per-bar factor has nothing
+        to compare against - and once the wrong scale is stored, incoming
+        correctly-scaled bars get "corrected" to match it. Yahoo's meta
+        regularMarketPrice comes from a different field than the history
+        series, so a ~100x disagreement identifies the bad scale; a smaller
+        disagreement is left alone (meta is a live quote, not a close).
+        """
+        if not self._is_jse_equity(symbol):
+            return
+        last_close = None
+        for ts in reversed(ordered):
+            value = self._to_float(records_by_ts[ts].get("close"))
+            if value is not None and value > 0:
+                last_close = value
+                break
+        if last_close is None:
+            return
+        anchor = self.yfinance.get_meta_price_rand(symbol)
+        if not anchor or not isinstance(anchor, (int, float)):
+            return
+        ratio = anchor / last_close
+        factor = None
+        if 50.0 <= ratio <= 200.0:
+            factor = 100.0
+        elif 0.005 <= ratio <= 0.02:
+            factor = 0.01
+        if factor is not None:
+            for record in records_by_ts.values():
+                self._rescale_record(record, factor)
+            logger.warning(
+                f"{symbol}: meta price R{anchor:g} vs converted close "
+                f"R{last_close:g} - rescaled batch x{factor:g}"
+            )
+            self._notify_unit_correction(symbol, factor, last_close, anchor)
+        elif not 0.5 <= ratio <= 2.0:
+            logger.warning(
+                f"{symbol}: meta price R{anchor:g} disagrees with converted "
+                f"close R{last_close:g} (ratio {ratio:g}) - left as-is"
+            )
+
+    def _notify_unit_correction(
+        self, symbol: str, factor: float, close: float, anchor: float
+    ) -> None:
+        """In-app notification for a first-ingest unit flip - best effort."""
+        try:
+            from app.notifications.notification_service import NotificationService
+            NotificationService(self.db).create_notification(
+                notification_type="system",
+                title=f"Price unit corrected: {symbol}",
+                message=(
+                    f"Yahoo's live price (R{anchor:g}) showed the ingested "
+                    f"series x{factor:g} off (close R{close:g}); the batch was "
+                    "rescaled to match."
+                ),
+                stock_symbol=symbol,
+            )
+        except Exception as e:
+            logger.warning(f"Could not record unit-correction notification: {e}")
+
     # Two independent feeds agreeing within this tolerance corroborate a
     # large move (crash/split); a single-source unit glitch does not.
     _CROSS_CHECK_TOLERANCE = 0.05
@@ -334,12 +425,20 @@ class DataService:
                             candidates.append(value)
             else:
                 quote = self.twelve_data.get_quote(symbol)
-                if not quote:
-                    return None
-                for key in ("close", "previous_close"):
-                    value = self._to_float(quote.get(key))
-                    if value is not None:
-                        candidates.append(value)
+                if quote:
+                    for key in ("close", "previous_close"):
+                        value = self._to_float(quote.get(key))
+                        if value is not None:
+                            candidates.append(value)
+                if not candidates:
+                    # Twelve Data disabled/absent: the meta price is a
+                    # different Yahoo field than the history series, so it
+                    # still corroborates a real crash and exposes a unit
+                    # glitch - without it every implausible close is
+                    # rejected forever.
+                    meta = self.yfinance.get_meta_price_rand(symbol)
+                    if meta and isinstance(meta, (int, float)):
+                        candidates.append(meta)
             if not candidates:
                 return None
             return any(
@@ -609,6 +708,12 @@ class DataService:
         ref_close = prev_stored.close_price if prev_stored and not trust_units else None
         ref_ts = prev_stored.timestamp if prev_stored and not trust_units else None
 
+        if ref_close is None:
+            # No stored anchor (first ingest, or a repair that must not trust
+            # the stored bars): the whole batch could be 100x off in either
+            # direction with nothing to catch it - check an independent one.
+            self._anchor_new_series_units(symbol, ordered, records_by_ts)
+
         rejected_ts = set()
         rescaled = []
         for ts in ordered:
@@ -707,11 +812,47 @@ class DataService:
                 price.adjusted_close = price.close_price
             new_prices.append(price)
 
-        if new_prices:
+        if new_prices or existing_rows:
             self.db.add_all(new_prices)
-            self.db.commit()
-        elif existing_rows:
-            self.db.commit()
+            try:
+                self.db.commit()
+            except IntegrityError:
+                # Cross-machine race (JOB_LOCK is per-machine): a concurrent
+                # writer committed some of these (symbol, timestamp) bars
+                # after `existing` was read. Roll back and insert only
+                # what's still missing rather than failing the whole batch.
+                # records_by_ts already holds the rescaled, de-rejected
+                # values - re-running the checks would rescale twice.
+                self.db.rollback()
+                stock = self._ensure_stock(symbol)
+                taken = {
+                    t for (t,) in self.db.query(StockPrice.timestamp).filter(
+                        StockPrice.symbol == symbol,
+                        StockPrice.timestamp.in_(list(records_by_ts.keys())),
+                    )
+                }
+                retried = 0
+                for timestamp, record in records_by_ts.items():
+                    if timestamp in taken:
+                        continue
+                    close = self._to_float(record.get("close"))
+                    if close is None or close <= 0:
+                        continue
+                    price = StockPrice(
+                        stock_id=stock.id, symbol=symbol,
+                        timestamp=timestamp, close_price=close,
+                    )
+                    self._apply_price_values(price, record)
+                    if not price.adjusted_close:
+                        price.adjusted_close = price.close_price
+                    self.db.add(price)
+                    retried += 1
+                self.db.commit()
+                logger.warning(
+                    f"{symbol}: recovered {retried} bar(s) after a concurrent "
+                    "write raced this batch (unique index caught it)"
+                )
+                return retried
 
         return len(new_prices)
 
@@ -789,22 +930,32 @@ class DataService:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=365 * cls.DIVIDEND_GUARD_YEARS)).date()
         return [amt for day, amt in existing_by_key if day >= cutoff]
 
-    @staticmethod
-    def _same_payout_other_unit(existing_by_key: dict, day, amount: float) -> bool:
-        """Whether a payout ~100x / ~1/100 of `amount` is already stored on
-        `day` - the same dividend in the other unit (cents vs Rand).
+    # Same payout stored under another date: providers date dividends
+    # differently (Twelve Data's ex-date vs Yahoo's quarter-end for STX40).
+    SAME_PAYOUT_WINDOW_DAYS = 20
 
-        Every refresh walks the provider's WHOLE history; a raw cents value
-        the guard didn't rescale missed the stored (correct) key and was
-        inserted as an "additional same-day dividend". 537 such 100x twins
-        had accumulated by 2026-11-23 (scripts/fix_dividend_cents.py).
+    @classmethod
+    def _same_payout_other_unit(cls, existing_by_key: dict, day, amount: float) -> bool:
+        """Whether this payout is already stored - within SAME_PAYOUT_WINDOW_DAYS
+        of `day`, at the same amount or ~100x / ~1/100 of it (cents vs Rand).
+
+        Every refresh walks the provider's WHOLE history. A raw cents value
+        the guard didn't rescale, or the same payout under another provider's
+        date, missed the stored key and was inserted again: 537 same-day 100x
+        twins by 2026-11-23, and after that repair a forced refresh re-added
+        42 STX40/ENX rows that differed only in date (Yahoo 2014-03-31 vs the
+        stored 2014-03-24). Same-day different amounts (a special next to an
+        interim) are NOT matched and are still stored.
         """
         if not amount or amount <= 0:
             return False
+        window = timedelta(days=cls.SAME_PAYOUT_WINDOW_DAYS)
         for stored_day, stored in existing_by_key:
-            if stored_day != day or not stored:
+            if not stored or abs(stored_day - day) > window:
                 continue
-            for factor in (100.0, 0.01):
+            for factor in (100.0, 0.01, 1.0):
+                if factor == 1.0 and stored_day == day:
+                    continue   # exact key - handled by the caller's own lookup
                 if abs(stored * factor - amount) <= 0.01 * amount:
                     return True
         return False
@@ -853,33 +1004,44 @@ class DataService:
 
         Yahoo reports .JO dividend amounts in cents for some tickers and Rand
         for others, so a blanket conversion is wrong. Two signals:
-        - amount > 50% of the contemporaneous share price -> cents;
+        - amount > 50% of the contemporaneous share price -> cents, UNLESS
+          the symbol's own dividend history vindicates the raw amount (real
+          capital returns and pre-delisting payouts can exceed half the
+          share price);
         - amount ~100x the median of the symbol's own stored dividends ->
-          cents. The 50%-of-price check alone misses an expensive share's
-        small cent dividend (a R2,500 stock paying 90c arrives as "90",
-        under half the price); the ~100x-median check catches it. The /100
-        result must land within 10x of the median so a genuine special
-        dividend isn't rescaled.
+          cents. The median check alone misses nothing below ~90x (a genuine
+          50-90x special dividend is indistinguishable from cents and is
+          deliberately kept raw), and the /100 result must land within 10x
+          of the median so a genuine special dividend isn't rescaled.
         """
+        import statistics
+        median = None
+        if history:
+            amounts = sorted(a for a in history if a and a > 0)
+            if len(amounts) >= 3:
+                median = statistics.median(amounts)
         if close and amount > close * 0.5:
+            if median is not None and median / 10 <= amount <= median * 20:
+                logger.info(
+                    f"{symbol}: dividend {amount} > 50% of share price "
+                    f"{close:.2f} but fits its dividend history "
+                    f"(median {median:.4f}) - keeping (capital return?)"
+                )
+                return amount
             logger.info(
                 f"Rescaling {symbol} dividend {amount} -> {amount / 100}: "
                 f"amount > 50% of share price {close:.2f}, assumed cents"
             )
             return amount / 100
-        if history:
-            import statistics
-            amounts = sorted(a for a in history if a and a > 0)
-            if len(amounts) >= 3:
-                median = statistics.median(amounts)
-                scaled = amount / 100
-                if amount >= 50 * median and median / 10 <= scaled <= median * 10:
-                    logger.info(
-                        f"Rescaling {symbol} dividend {amount} -> {scaled}: "
-                        f"~{amount / median:.0f}x the median stored dividend "
-                        f"({median:.4f}), assumed cents"
-                    )
-                    return scaled
+        if median is not None:
+            scaled = amount / 100
+            if amount >= 90 * median and median / 10 <= scaled <= median * 10:
+                logger.info(
+                    f"Rescaling {symbol} dividend {amount} -> {scaled}: "
+                    f"~{amount / median:.0f}x the median stored dividend "
+                    f"({median:.4f}), assumed cents"
+                )
+                return scaled
         return amount
 
     def update_dividends(self, symbols: List[str], freshness_days: int = 7) -> int:
@@ -912,7 +1074,14 @@ class DataService:
                 # uncommitted rows for symbols 1..N-1 while `saved` still
                 # counted them.
                 self.db.commit()
-                saved += self._update_dividends_for_symbol(symbol)
+                result = self._update_dividends_for_symbol(symbol)
+                if result is None:
+                    # Every provider failed cleanly (no exception): stamping
+                    # last_dividend_fetch here would freeze the freshness
+                    # window and the symbol would never be retried.
+                    self.last_failed_dividend_symbols.append(symbol)
+                    continue
+                saved += result
                 stock = self.db.query(Stock).filter(Stock.symbol == symbol).first()
                 if stock is None:
                     # A symbol that paid nothing gets no row from the fetch -
@@ -930,10 +1099,17 @@ class DataService:
         logger.info(f"Saved {saved} new dividend records")
         return saved
 
-    def _update_dividends_for_symbol(self, symbol: str) -> int:
-        """Fetch and store one symbol's dividends; returns rows added."""
+    def _update_dividends_for_symbol(self, symbol: str) -> Optional[int]:
+        """Fetch and store one symbol's dividends; returns rows added.
+
+        None means every provider failed (not "no dividends") - the caller
+        must not stamp last_dividend_fetch or a clean outage freezes the
+        freshness window and the symbol is never retried. A non-payer is a
+        0: Yahoo answers with an empty series, which is a successful fetch.
+        """
         saved = 0
         td_dividends = self.twelve_data.get_dividends(symbol)
+        td_usable = False  # any TD row with a parseable ex-date
 
         if td_dividends:
             stock = self.db.query(Stock).filter(Stock.symbol == symbol).first()
@@ -1019,6 +1195,7 @@ class DataService:
 
             # A truthy-but-useless TD payload (rows with no parseable
             # ex-date) must not suppress the Yahoo fallback.
+            td_usable = usable > 0
             if usable:
                 return saved
             logger.warning(
@@ -1027,6 +1204,8 @@ class DataService:
 
         # Fallback: Yahoo Finance has ex-dividend dates but no payment dates.
         dividends = self.yfinance.get_dividends(symbol)
+        if dividends is None and not td_usable:
+            return None  # no usable answer from either provider - not a successful empty
         if dividends is None or dividends.empty:
             return saved
 
@@ -1237,9 +1416,17 @@ class DataService:
         yahoo_needed: Dict[str, tuple] = {}
 
         # Twelve Data first, per symbol - its history endpoint takes one
-        # symbol per request anyway.
+        # symbol per request anyway. The caller holds the cross-process job
+        # lock for this whole method, so rate-limit sleeps inside
+        # get_historical_data must not stretch it unboundedly (~12 min seen
+        # on the free tier): past the budget the rest of the list goes
+        # straight to Yahoo, which serves JSE history quota-free anyway.
+        td_deadline = time.monotonic() + self.TD_HISTORY_TIME_BUDGET
         for symbol, (start, backfill) in plans.items():
             outputsize = min(days, max((end_naive - start).days, 10))
+            if time.monotonic() > td_deadline:
+                yahoo_needed[symbol] = (start, backfill)
+                continue
             try:
                 historical = self.twelve_data.get_historical_data(
                     symbol,

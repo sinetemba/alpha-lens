@@ -151,7 +151,7 @@ def test_apply_staleness_against_the_market_session():
     ffill = _scan_row("2026-11-19", "2026-11-10", 0.0)       # zero-volume bars since
     no_bars = _scan_row("2026-11-17", "2026-11-17", 2.0)      # Yahoo stopped serving bars
     dead = _scan_row("2026-11-19", None, 0.0)
-    _apply_staleness([fresh, ffill, no_bars, dead])
+    _apply_staleness([fresh, ffill, no_bars, dead], market_day=date(2026, 11, 19))
 
     assert fresh["sessions_since_trade"] == 0 and fresh["day_change"] == 1.5
     assert ffill["sessions_since_trade"] == 7 and ffill["day_change"] is None
@@ -165,13 +165,13 @@ def test_apply_staleness_against_the_market_session():
 
 def test_apply_staleness_counts_weekdays_over_a_weekend():
     friday = _scan_row("2026-11-16", "2026-11-13")  # Fri trade, Mon session
-    _apply_staleness([friday])
+    _apply_staleness([friday], market_day=date(2026, 11, 16))
     assert friday["sessions_since_trade"] == 1
 
 
 def test_influences_name_the_last_trade():
     row = _summarise_symbol(_bars([1_000] * 55 + [0] * 5), "Y.JO", "Y")
-    _apply_staleness([row])
+    _apply_staleness([row], market_day=date.fromisoformat(row["dates"][-1]))
     text = " ".join(_influences(row))
     assert "Last traded" in text and "5 sessions ago" in text
 
@@ -225,6 +225,16 @@ def test_scanned_row_carries_a_setup():
     assert row["setup"] in {
         "Extended", "Recovery · long", "Bounce · short", "Trend · mid", "Weak", "Watch",
     }
+
+
+def test_mom_3m_is_none_without_63_bars():
+    """A fresh listing's shorter-window move must not masquerade as 3m momentum."""
+    short = _summarise_symbol(_bars([1_000] * 50), "X.JO", "X")
+    full = _summarise_symbol(_bars([1_000] * 80), "X.JO", "X")
+    assert short["mom_3m"] is None
+    assert full["mom_3m"] == pytest.approx(0.0)
+    # And the score/setup treat None as neutral, not a crash.
+    assert "3-month momentum" not in " ".join(_influences(short))
 
 
 # --- dividend yield --------------------------------------------------------
@@ -345,6 +355,57 @@ def test_scan_failure_returns_empty_missing(monkeypatch):
     assert results == [] and missing == [] and "offline" in error
 
 
+def test_wholesale_missing_is_a_scan_error(monkeypatch):
+    """Every requested symbol unusable is a feed/code failure, not 'no shares
+    below the threshold' - it must report an error and must NOT persist as a
+    snapshot (2026-11-26: a stale updater skipped all 111 on AttributeError
+    and the empty result read as a real empty market for 48h)."""
+    from app.services import penny_scan
+
+    n = 60
+    idx = pd.bdate_range("2026-01-01", periods=n)
+    empty_frame = pd.DataFrame(
+        {"Open": [float("nan")] * n, "High": [float("nan")] * n,
+         "Low": [float("nan")] * n, "Close": [float("nan")] * n,
+         "Volume": [0] * n}, index=idx,
+    )
+    data = pd.concat({"AAA.JO": empty_frame, "BBB.JO": empty_frame}, axis=1)
+    monkeypatch.setattr(penny_scan, "JSE_PENNY_CANDIDATES", {"AAA": "A", "BBB": "B"})
+    monkeypatch.setattr(penny_scan.yf, "download", lambda *a, **k: data)
+
+    results, _, error, missing = penny_scan.scan_penny_stocks(())
+    assert results == []
+    assert error is not None and "feed-wide" in error
+    assert sorted(missing) == ["AAA", "BBB"]
+
+
+def test_scan_survives_a_symbol_error(monkeypatch):
+    """One malformed frame must not take down the whole scan."""
+    from app.services import penny_scan
+
+    n = 60
+    idx = pd.bdate_range("2026-01-01", periods=n)
+    frame = pd.DataFrame({
+        "Open": [200.0] * n, "High": [200.0] * n, "Low": [200.0] * n,
+        "Close": [200.0] * n, "Volume": [100_000] * n,
+    }, index=idx)
+    data = pd.concat({"AAA.JO": frame, "BBB.JO": frame}, axis=1)
+    monkeypatch.setattr(penny_scan, "JSE_PENNY_CANDIDATES", {"AAA": "A", "BBB": "B"})
+    monkeypatch.setattr(penny_scan.yf, "download", lambda *a, **k: data)
+
+    real = penny_scan._summarise_symbol
+    def flaky(d, yf_symbol, symbol):
+        if symbol == "BBB":
+            raise ValueError("malformed frame")
+        return real(d, yf_symbol, symbol)
+    monkeypatch.setattr(penny_scan, "_summarise_symbol", flaky)
+
+    results, _, error, missing = penny_scan.scan_penny_stocks(())
+    assert error is None
+    assert [r["symbol"] for r in results] == ["AAA"]
+    assert missing == ["BBB"]
+
+
 def test_coverage_text():
     from app.dashboard.penny_stocks import _coverage_text
     assert _coverage_text(82, []) == " · 82 of 82 symbols returned data"
@@ -372,7 +433,6 @@ def test_volume_rule_needs_a_real_rise(recent, points):
 
 
 def test_influences_and_score_agree_on_volume():
-    from app.services.penny_scan import _potential_score
     row = _summarise_symbol(_bars([100_000] * 50 + [110_000] * 10), "Y.JO", "Y")
     assert row["vol_recent"] < row["vol_base"] * 1.2
     assert not any("rising" in i for i in _influences(row))
@@ -396,9 +456,77 @@ def test_price_chart_short_history_skips_unwarmed_sma():
     assert [t.name for t in _price_chart(row).data] == ["Close", "SMA-20"]
 
 
+# --- grid sorting & snapshot serving ----------------------------------------
+
+def test_sort_rows_desc_and_asc_with_nones_last():
+    from app.dashboard.penny_stocks import _sort_rows
+    rows = [
+        {"symbol": "A", "score": 10, "rsi": None},
+        {"symbol": "B", "score": 90, "rsi": 25},
+        {"symbol": "C", "score": None, "rsi": 70},
+    ]
+    assert [r["symbol"] for r in _sort_rows(rows, "Potential")] == ["B", "A", "C"]
+    assert [r["symbol"] for r in _sort_rows(rows, "RSI (oversold first)")] == ["B", "C", "A"]
+
+
+def _snap_row(symbol="AAA", price=1.0):
+    return {"symbol": symbol, "price": price, "score": 50}
+
+
+def test_penny_scan_serves_a_fresh_snapshot(db_session, monkeypatch):
+    from app.dashboard import penny_stocks
+    from app.services import penny_scan
+    penny_scan.save_scan_snapshot(
+        db_session, [_snap_row()], datetime.now(timezone.utc), ["X"])
+    monkeypatch.setattr(
+        penny_stocks, "_scan_penny_stocks",
+        lambda extra: pytest.fail("fresh snapshot must skip the live scan"),
+    )
+    results, scanned_at, error, missing = penny_stocks._penny_scan(db_session, ())
+    assert results == [_snap_row()] and error is None and missing == ["X"]
+    assert scanned_at is not None
+
+
+def test_penny_scan_stale_snapshot_falls_back_to_live(db_session, monkeypatch):
+    from app.dashboard import penny_stocks
+    from app.services import penny_scan
+    old = datetime.now(timezone.utc) - penny_stocks.SCAN_SNAPSHOT_MAX_AGE - timedelta(hours=1)
+    penny_scan.save_scan_snapshot(db_session, [_snap_row()], old, [])
+    live = ([_snap_row("ZZZ", 2.0)], datetime.now(timezone.utc), None, [])
+    monkeypatch.setattr(penny_stocks, "_scan_penny_stocks", lambda extra: live)
+    results, _, error, _ = penny_stocks._penny_scan(db_session, ())
+    assert [r["symbol"] for r in results] == ["ZZZ"] and error is None
+    # And the fresh live scan replaced the snapshot for the next visitor.
+    snap_results, _, _ = penny_scan.load_scan_snapshot(db_session)
+    assert [r["symbol"] for r in snap_results] == ["ZZZ"]
+
+
+def test_penny_scan_rescan_forces_live(db_session, monkeypatch):
+    from app.dashboard import penny_stocks
+    from app.services import penny_scan
+    penny_scan.save_scan_snapshot(
+        db_session, [_snap_row()], datetime.now(timezone.utc), [])
+    live = ([_snap_row("ZZZ", 2.0)], datetime.now(timezone.utc), None, [])
+    monkeypatch.setattr(penny_stocks, "_scan_penny_stocks", lambda extra: live)
+    results, _, _, _ = penny_stocks._penny_scan(db_session, (), force_live=True)
+    assert [r["symbol"] for r in results] == ["ZZZ"]
+
+
+def test_penny_scan_live_error_is_not_persisted(db_session, monkeypatch):
+    from app.dashboard import penny_stocks
+    from app.services import penny_scan
+    monkeypatch.setattr(
+        penny_stocks, "_scan_penny_stocks",
+        lambda extra: ([], datetime.now(timezone.utc), "Yahoo down", []),
+    )
+    results, _, error, _ = penny_stocks._penny_scan(db_session, ())
+    assert results == [] and error == "Yahoo down"
+    assert penny_scan.load_scan_snapshot(db_session) is None
+
+
 # --- SA public holidays in staleness ---------------------------------------
 
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 
 @pytest.mark.parametrize("year, easter", [
@@ -430,15 +558,156 @@ def test_staleness_skips_public_holidays():
     # Last trade Tue 15 Dec 2026; 16 Dec (Reconciliation) is closed, so by
     # Thu 17 Dec only one session (the 16th doesn't count) has passed.
     row = _scan_row("2026-12-17", "2026-12-15")
-    _apply_staleness([row])
+    _apply_staleness([row], market_day=date(2026, 12, 17))
     assert row["sessions_since_trade"] == 1
     # Across Christmas: Thu 24 Dec -> Mon 28 Dec counts only the 24th itself
     xmas = _scan_row("2026-12-28", "2026-12-24")
-    _apply_staleness([xmas])
+    _apply_staleness([xmas], market_day=date(2026, 12, 28))
     assert xmas["sessions_since_trade"] == 1  # 25 Dec holiday, 26-27 weekend
 
 
 def test_staleness_spans_new_year():
     row = _scan_row("2027-01-04", "2026-12-31")  # 1 Jan holiday, then weekend
-    _apply_staleness([row])
+    _apply_staleness([row], market_day=date(2027, 1, 4))
     assert row["sessions_since_trade"] == 1
+
+
+def test_previous_trading_session_skips_weekends_and_holidays():
+    from app.services.penny_scan import _previous_trading_session
+    assert _previous_trading_session(date(2026, 11, 30)) == date(2026, 11, 27)  # Mon -> Fri
+    assert _previous_trading_session(date(2026, 12, 16)) == date(2026, 12, 15)  # Reconciliation Day
+    assert _previous_trading_session(date(2026, 11, 25)) == date(2026, 11, 24)  # ordinary week
+
+
+def test_apply_staleness_floors_market_day_at_the_previous_session(monkeypatch):
+    """A wholesale-stale .JO feed: data-max alone would count staleness from a
+    date that is itself days behind - the calendar floor must catch it."""
+    from app.services import penny_scan
+    monkeypatch.setattr(penny_scan, "_previous_trading_session", lambda day: date(2026, 11, 25))
+    rows = [_scan_row("2026-11-18", "2026-11-18", 1.0)]
+    _apply_staleness(rows)  # data max says 11-18; the calendar says 11-25
+    assert rows[0]["sessions_since_trade"] == 5
+    assert rows[0]["day_change"] is None
+
+
+def test_apply_staleness_keeps_newer_data_market_day(monkeypatch):
+    """Fresh intraday bars beat the calendar floor: last session is today."""
+    from app.services import penny_scan
+    monkeypatch.setattr(penny_scan, "_previous_trading_session", lambda day: date(2026, 11, 25))
+    rows = [_scan_row("2026-11-26", "2026-11-26", 1.0)]
+    _apply_staleness(rows)
+    assert rows[0]["sessions_since_trade"] == 0
+    assert rows[0]["day_change"] == 1.0
+
+
+# --- top picks -------------------------------------------------------------
+
+def _pick_row(**overrides):
+    row = {
+        "symbol": "CLH", "name": "City Lodge", "price": 4.0, "score": 50,
+        "setup": "Watch", "rsi": 50.0, "mom_3m": 0.0, "off_low": 10.0,
+        "traded_value": 50_000.0, "div_yield": 0.0,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_pick_base_score_setup_bonus():
+    from app.dashboard.penny_stocks import _pick_base_score
+    base, blocked = _pick_base_score(_pick_row(setup="Recovery · long"), {})
+    assert base == 60 and not blocked
+    extended, _ = _pick_base_score(_pick_row(setup="Extended"), {})
+    assert extended == 35  # 50 - 15 overbought penalty
+
+
+def test_pick_base_score_news_sentiment_and_block():
+    from app.dashboard.penny_stocks import _pick_base_score
+    news = {"CLH": (3, 0, False)}
+    score, blocked = _pick_base_score(_pick_row(), news)
+    assert score == 56 and not blocked  # +2/headline, capped at +8
+    news = {"CLH": (0, 4, False)}
+    score, _ = _pick_base_score(_pick_row(), news)
+    assert score == 35  # -5/headline, capped at -15
+    _, blocked = _pick_base_score(_pick_row(), {"CLH": (0, 0, True)})
+    assert blocked
+
+
+def test_pick_news_map_counts_and_blocks(db_session):
+    from app.dashboard.penny_stocks import _pick_news_map
+    from app.models.base import utcnow_naive
+    from app.models.news import NewsArticle
+
+    def _article(sym, title, days_ago=5):
+        db_session.add(NewsArticle(
+            title=title, url=f"u/{sym}/{abs(hash(title)) % 10**8}",
+            source="moneyweb", stock_symbol=sym,
+            published_at=utcnow_naive() - timedelta(days=days_ago),
+        ))
+
+    _article("AAA", "AAA wins new mining contract")
+    _article("AAA", "AAA reports impairment charge")
+    _article("BBB", "BBB placed under business rescue")
+    _article("CCC", "CCC headline", days_ago=120)  # outside the window
+    db_session.commit()
+
+    news = _pick_news_map(db_session, ["AAA", "BBB", "CCC"])
+    assert news["AAA"] == (1, 1, False)
+    assert news["BBB"] == (0, 0, True)
+    assert "CCC" not in news
+
+
+def _add_headline(db_session, sym, title, days_ago=5):
+    from app.models.base import utcnow_naive
+    from app.models.news import NewsArticle
+    db_session.add(NewsArticle(
+        title=title, url=f"u/{sym}/{abs(hash(title)) % 10**8}",
+        source="moneyweb", stock_symbol=sym,
+        published_at=utcnow_naive() - timedelta(days=days_ago),
+    ))
+
+
+def test_headline_keywords_use_word_boundaries(db_session):
+    from app.dashboard.penny_stocks import _pick_news_map
+    _add_headline(db_session, "AAA", "Shareholders disapproved the deal")  # not "approv"
+    _add_headline(db_session, "AAA", "AAA reports record loss for the year")  # not "record sales"
+    db_session.commit()
+    news = _pick_news_map(db_session, ["AAA"])
+    assert news["AAA"] == (0, 0, False)
+
+
+def test_block_keyword_exempted_by_a_resolving_headline(db_session):
+    """'Suspension lifted' is good news, not a disqualifier."""
+    from app.dashboard.penny_stocks import _pick_news_map
+    _add_headline(db_session, "AAA", "Suspension of AAA shares lifted by the JSE")
+    _add_headline(db_session, "BBB", "BBB placed under business rescue")
+    _add_headline(db_session, "BBB", "BBB exits business rescue")
+    db_session.commit()
+    news = _pick_news_map(db_session, ["AAA", "BBB"])
+    assert news["AAA"] == (0, 0, False)
+    # The rescue filing still blocks even though a later headline resolved it -
+    # blocking is conservative (any unresolved block headline disqualifies).
+    assert news["BBB"][2] is True
+
+
+def test_neg_keyword_beats_pos_in_one_headline(db_session):
+    """'profit warning' must win over 'record sales' - risk words take priority."""
+    from app.dashboard.penny_stocks import _pick_news_map
+    _add_headline(db_session, "AAA", "AAA issues profit warning despite record sales")
+    db_session.commit()
+    assert _pick_news_map(db_session, ["AAA"])["AAA"] == (0, 1, False)
+
+
+def test_pick_reasons_mentions_setup_and_profitability():
+    from app.dashboard.penny_stocks import _pick_reasons
+    reasons = _pick_reasons(
+        _pick_row(setup="Recovery · long", rsi=44.0, mom_3m=5.0,
+                  off_low=12.0, div_yield=4.2),
+        (2, 0, False),
+        {"blocked": False, "headline": "Interim results up 15%"},
+        {"trailingEps": 0.3, "trailingPE": 8.0},
+    )
+    text = " | ".join(reasons)
+    assert "Recovery · long" in text
+    assert "RSI 44" in text and "+12% above the 52-week low" in text
+    assert "Profitable (P/E ~8)" in text
+    assert "Interim results up 15%" in text

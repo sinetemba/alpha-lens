@@ -428,3 +428,154 @@ def test_update_historical_batch_slices_each_symbols_window(db_session):
     stored = {p.timestamp for p in db_session.query(StockPrice).filter_by(symbol="INC")}
     assert datetime(old_bar.year, old_bar.month, old_bar.day) not in stored
     assert latest + timedelta(days=1) in stored
+
+
+# ------------------------------------------------- _anchor_new_series_units
+
+def _records(closes, start=datetime(2026, 11, 2)):
+    """Daily record dicts like _save_recent_bars/_bulk_save_stock_prices take."""
+    return [
+        {
+            "timestamp": start + timedelta(days=i),
+            "open": c, "high": c, "low": c, "close": c,
+            "adjusted_close": None, "volume": 1000,
+        }
+        for i, c in enumerate(closes)
+    ]
+
+
+def test_first_ingest_rescaled_up_when_meta_shows_100x_low(db_session):
+    """A Yahoo series served entirely in Rand (min >= ~R1) passes the 1c
+    test in jse_units and arrives converted 100x low; with no stored bars
+    the per-bar factor has no anchor - Yahoo's meta price must catch it."""
+    svc = _service(db_session)
+    svc.yfinance.get_meta_price_rand.return_value = 85.0  # R85 live price
+    svc._bulk_save_stock_prices("NEW", _records([0.85, 0.85, 0.85]))
+
+    rows = db_session.query(StockPrice).filter_by(symbol="NEW").all()
+    assert len(rows) == 3
+    assert all(r.close_price == pytest.approx(85.0) for r in rows)
+
+
+def test_first_ingest_rescaled_down_when_meta_shows_100x_high(db_session):
+    """The mirror image: a cents series kept in Rand lands 100x high."""
+    svc = _service(db_session)
+    svc.yfinance.get_meta_price_rand.return_value = 45.0
+    svc._bulk_save_stock_prices("NEW", _records([4500.0, 4500.0]))
+
+    rows = db_session.query(StockPrice).filter_by(symbol="NEW").all()
+    assert all(r.close_price == pytest.approx(45.0) for r in rows)
+
+
+def test_first_ingest_left_alone_when_meta_agrees(db_session):
+    svc = _service(db_session)
+    svc.yfinance.get_meta_price_rand.return_value = 45.0
+    svc._bulk_save_stock_prices("NEW", _records([45.0, 45.2, 44.8]))
+
+    rows = db_session.query(StockPrice).filter_by(symbol="NEW").order_by(StockPrice.timestamp).all()
+    assert [r.close_price for r in rows] == pytest.approx([45.0, 45.2, 44.8])
+
+
+def test_first_ingest_left_alone_when_meta_disagrees_otherwise(db_session):
+    """A disagreement that is not ~100x is a live-vs-close gap, not a unit
+    problem - leave the batch as the conversion produced it."""
+    svc = _service(db_session)
+    svc.yfinance.get_meta_price_rand.return_value = 200.0
+    svc._bulk_save_stock_prices("NEW", _records([45.0, 45.0]))
+
+    rows = db_session.query(StockPrice).filter_by(symbol="NEW").all()
+    assert all(r.close_price == pytest.approx(45.0) for r in rows)
+
+
+def test_anchor_not_consulted_when_stored_bars_exist(db_session):
+    _add_bar(db_session, "SBK", datetime(2026, 10, 30), 40.0)
+    svc = _service(db_session)
+    svc._bulk_save_stock_prices("SBK", _records([40.1]))
+    svc.yfinance.get_meta_price_rand.assert_not_called()
+
+
+def test_anchor_skips_non_jse_symbols(db_session):
+    svc = _service(db_session)
+    svc._bulk_save_stock_prices("ZAR=X", _records([18.0]))
+    svc.yfinance.get_meta_price_rand.assert_not_called()
+
+
+def test_anchor_runs_under_trust_units_repairs(db_session):
+    """normalize_closes ignores the stored anchor (that is what it repairs),
+    so the meta check is the only thing protecting it from the same edge."""
+    _add_bar(db_session, "FIX", datetime(2026, 10, 30), 0.85)
+    svc = _service(db_session)
+    svc.yfinance.get_meta_price_rand.return_value = 85.0
+    svc._bulk_save_stock_prices("FIX", _records([0.85]), trust_units=True)
+
+    row = db_session.query(StockPrice).filter_by(
+        symbol="FIX", timestamp=datetime(2026, 11, 2)
+    ).one()
+    assert row.close_price == pytest.approx(85.0)
+
+
+# ---------------------------------------- corroboration without Twelve Data
+
+def test_corroboration_falls_back_to_meta_when_twelve_data_off(db_session):
+    """TWELVE_DATA_ENABLED=false used to make every >3x move an auto-reject:
+    _close_corroborated had no second source. Yahoo's meta price (a
+    different field than the history series) now corroborates a real crash
+    and still exposes a glitch."""
+    from datetime import datetime
+    svc = _service(db_session)
+    svc.twelve_data.get_quote.return_value = None
+    ts = datetime(2026, 11, 24)
+
+    svc.yfinance.get_meta_price_rand.return_value = 14.6   # live price agrees
+    assert svc._close_corroborated("SBK", ts, 15.0, source="yfinance") is True
+
+    svc.yfinance.get_meta_price_rand.return_value = 45.0   # live price refutes
+    assert svc._close_corroborated("SBK", ts, 15.0, source="yfinance") is False
+
+    svc.yfinance.get_meta_price_rand.return_value = None   # no second source
+    assert svc._close_corroborated("SBK", ts, 15.0, source="yfinance") is None
+
+
+# ------------------------------------------------ IntegrityError retry
+
+def test_bulk_save_recovers_from_integrity_race(db_session, monkeypatch):
+    """A concurrent writer committing the same (symbol, ts) bars first made
+    the whole batch roll back; the retry now inserts only what's missing."""
+    from sqlalchemy.exc import IntegrityError
+    svc = _service(db_session)
+    failed = {"called": False}
+    real_commit = db_session.commit
+
+    def flaky_commit():
+        if not failed["called"]:
+            failed["called"] = True
+            raise IntegrityError(
+                "INSERT INTO stock_prices ...", {},
+                Exception("UNIQUE constraint failed: symbol, timestamp"),
+            )
+        return real_commit()
+
+    monkeypatch.setattr(db_session, "commit", flaky_commit)
+
+    saved = svc._bulk_save_stock_prices("NEW", _records([10.0, 10.1, 10.2]))
+
+    assert saved == 3
+    assert db_session.query(StockPrice).filter_by(symbol="NEW").count() == 3
+
+
+# ------------------------------------------------ Twelve Data time budget
+
+def test_td_history_budget_pushes_rest_to_yahoo(db_session):
+    """Rate-limit sleeps inside the Twelve Data loop used to hold the job
+    lock for ~12 minutes; past the budget the rest of the list goes to
+    Yahoo."""
+    svc = _service(db_session)
+    svc.TD_HISTORY_TIME_BUDGET = -1  # deadline already past
+    frame = _frame([(datetime(2026, 11, 10), 100.0)])
+    svc.yfinance.get_history_batch.return_value = {"A": frame, "B": frame}
+
+    results, failed = svc.update_historical_data_batch(["A", "B"], days=30)
+
+    svc.twelve_data.get_historical_data.assert_not_called()
+    assert failed == []
+    assert svc.yfinance.get_history_batch.called

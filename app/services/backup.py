@@ -89,12 +89,17 @@ def _verify_sqlite(target: Path) -> None:
         raise RuntimeError(f"integrity_check failed: {rows[0][0] if rows else 'no result'}")
 
 
-def _verify_postgres(target: Path) -> None:
-    """`pg_restore -l` parses the archive TOC - a truncated dump fails it."""
+def _verify_postgres(target: Path) -> bool:
+    """`pg_restore -l` parses the archive TOC - a truncated dump fails it.
+
+    Returns False when pg_restore isn't installed and the dump could not be
+    verified - it is still kept, but callers should flag it as unverified
+    rather than letting it pass as a proven-restorable backup.
+    """
     pg_restore = _find_pg_tool("pg_restore")
     if not pg_restore:
         logger.warning("pg_restore not found - skipping backup verification")
-        return
+        return False
     result = subprocess.run(
         [pg_restore, "-l", str(target)], capture_output=True, text=True, timeout=120
     )
@@ -102,6 +107,7 @@ def _verify_postgres(target: Path) -> None:
         raise RuntimeError(
             f"pg_restore -l failed ({result.returncode}): {result.stderr.strip()[:300]}"
         )
+    return True
 
 
 def _backup_postgres(url, target: Path) -> None:
@@ -154,12 +160,20 @@ def _prune(keep: int) -> int:
     return removed
 
 
+# Whether the most recent backup was verified restorable. False means the
+# file was kept but never proven (pg_restore missing); the caller records
+# it in the run detail so an unverified archive can't pass as a good one.
+last_backup_verified: Optional[bool] = None
+
+
 def backup_database() -> Path:
     """Take a backup now and prune old ones. Returns the new file's path.
 
     Raises on failure; a partial file is removed so it never counts as the
     newest backup.
     """
+    global last_backup_verified
+    last_backup_verified = None
     url = make_url(settings.database_url)
     # Second-resolution + PID: two concurrent backups (daemon catch-up vs a
     # manual --backup) used to target the same file and interleave output.
@@ -186,9 +200,10 @@ def backup_database() -> Path:
     # before counting it as a restorable backup.
     try:
         if url.get_backend_name() == "postgresql":
-            _verify_postgres(target)
+            last_backup_verified = _verify_postgres(target)
         else:
             _verify_sqlite(target)
+            last_backup_verified = True
     except Exception:
         target.unlink(missing_ok=True)
         raise

@@ -190,15 +190,20 @@ def _render_backups(db: Session):
         with st.spinner("Backing up the database..."):
             try:
                 path = backup.backup_database()
+                unverified = (
+                    " (unverified - pg_restore not found)"
+                    if backup.last_backup_verified is False else ""
+                )
                 # Heartbeat row so the status table above reflects the manual
                 # backup too, not just the daemon's weekly run.
                 db.add(UpdaterRun(
                     job_name="database_backup", success=True,
-                    detail=f"manual: {path.name}",
+                    detail=f"manual: {path.name}{unverified}",
                 ))
                 db.commit()
                 st.session_state["settings_backup_flash"] = (
-                    "success", f"Backup written to {path.name}."
+                    "warning" if unverified else "success",
+                    f"Backup written to {path.name}.{unverified}",
                 )
             except Exception as e:
                 db.rollback()

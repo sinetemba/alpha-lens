@@ -240,6 +240,54 @@ def test_bulk_save_ignores_zero_prices_and_heals_adjusted_close(db_session):
     assert rows[11].adjusted_close == pytest.approx(1.62)
 
 
+def test_update_stock_prices_falls_back_to_yahoo_when_quote_rejected(db_session, monkeypatch):
+    """A Twelve Data quote rejected at save time (implausible close) must
+    still get the Yahoo fallback - it used to land in last_failed_symbols
+    with Yahoo never tried."""
+    import pandas as pd
+
+    data_service = DataService(db_session)
+    data_service.twelve_data = MagicMock(enabled=True)
+    data_service.twelve_data.max_batch_size.return_value = 8
+    data_service.twelve_data.get_multiple_quotes.return_value = {
+        "NPN": {"timestamp": "2024-01-15 10:00:00", "close": "102.5", "mic_code": "XJSE"},
+        "SOL": {"timestamp": "2024-01-15 10:00:00", "close": "999.0", "mic_code": "XJSE"},
+    }
+    data_service.yfinance = MagicMock()
+    data_service.yfinance.get_latest_bars.return_value = {
+        "SOL": pd.DataFrame({"Close": [100.0]})
+    }
+    monkeypatch.setattr(
+        data_service, "_save_price_from_quote", lambda s, q: s == "NPN")
+    monkeypatch.setattr(data_service, "_save_recent_bars", lambda s, h: True)
+    monkeypatch.setattr(
+        data_service, "_update_technical_indicators", lambda *a, **k: None)
+
+    updated = data_service.update_stock_prices(["NPN", "SOL"])
+
+    assert updated == 2
+    data_service.yfinance.get_latest_bars.assert_called_once_with(["SOL"])
+    assert data_service.last_failed_symbols == []
+
+
+def test_update_stock_prices_rejected_and_yahoo_empty_is_failed(db_session, monkeypatch):
+    """Quote rejected AND Yahoo returns nothing -> last_failed_symbols."""
+    data_service = DataService(db_session)
+    data_service.twelve_data = MagicMock(enabled=True)
+    data_service.twelve_data.max_batch_size.return_value = 8
+    data_service.twelve_data.get_multiple_quotes.return_value = {
+        "SOL": {"timestamp": "2024-01-15 10:00:00", "close": "999.0", "mic_code": "XJSE"},
+    }
+    data_service.yfinance = MagicMock()
+    data_service.yfinance.get_latest_bars.return_value = {}
+    monkeypatch.setattr(data_service, "_save_price_from_quote", lambda s, q: False)
+
+    updated = data_service.update_stock_prices(["SOL"])
+
+    assert updated == 0
+    assert data_service.last_failed_symbols == ["SOL"]
+
+
 def test_update_stock_prices_skips_disabled_twelve_data(db_session):
     data_service = DataService(db_session)
     data_service.twelve_data = MagicMock(enabled=False)

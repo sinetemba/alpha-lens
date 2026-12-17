@@ -1,4 +1,5 @@
 """Home page movers: honest failure text and the tracked-shares fallback."""
+import pytest
 from datetime import datetime
 
 from app.dashboard.home import _movers_failure_text, _tracked_movers
@@ -35,3 +36,51 @@ def test_fallback_ranks_tracked_shares_by_last_session_move(db_session):
     assert [w["Symbol"] for w in winners] == ["UPP - UPP Ltd", "SML - SML Ltd"]
     assert [l["Symbol"] for l in losers] == ["DWN - DWN Ltd"]
     assert round(losers[0]["Change"], 2) == -10.0
+
+
+# --- _get_daily_gain ------------------------------------------------------
+
+from types import SimpleNamespace
+from datetime import timedelta
+from app.dashboard.home import _get_daily_gain
+from app.models.base import utcnow_naive
+
+
+def _bar(db, symbol, ts, close):
+    db.add(StockPrice(stock_id=0, symbol=symbol, timestamp=ts, close_price=close))
+
+
+def test_daily_gain_skips_holdings_that_did_not_trade_last_session(db_session):
+    """A suspended stock's months-old last move used to be summed in as
+    "today's" gain."""
+    today = utcnow_naive().date()
+    _bar(db_session, "SOL", datetime.combine(today - timedelta(days=1), datetime.min.time()), 100.0)
+    _bar(db_session, "SOL", datetime.combine(today, datetime.min.time()), 102.0)
+    old = today - timedelta(days=60)
+    _bar(db_session, "KBO", datetime.combine(old - timedelta(days=1), datetime.min.time()), 50.0)
+    _bar(db_session, "KBO", datetime.combine(old, datetime.min.time()), 60.0)
+    db_session.commit()
+
+    holdings = [SimpleNamespace(symbol="SOL", quantity=10),
+                SimpleNamespace(symbol="KBO", quantity=10)]
+
+    assert _get_daily_gain(db_session, holdings) == pytest.approx(20.0)
+
+
+def test_daily_gain_is_zero_when_every_series_is_stale(db_session):
+    old = utcnow_naive().date() - timedelta(days=60)
+    _bar(db_session, "KBO", datetime.combine(old - timedelta(days=1), datetime.min.time()), 50.0)
+    _bar(db_session, "KBO", datetime.combine(old, datetime.min.time()), 60.0)
+    db_session.commit()
+
+    assert _get_daily_gain(db_session, [SimpleNamespace(symbol="KBO", quantity=10)]) == 0.0
+
+
+# --- market_days ----------------------------------------------------------
+
+def test_trading_sessions_skips_weekends_and_holidays():
+    from app.utils.market_days import trading_sessions_between
+    from datetime import date
+    # 25 Dec 2026 (Fri) is a JSE holiday; 26-27 is the weekend.
+    assert trading_sessions_between(date(2026, 12, 24), date(2026, 12, 28)) == 1
+    assert trading_sessions_between(date(2026, 12, 28), date(2026, 12, 28)) == 0

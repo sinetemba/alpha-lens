@@ -2,9 +2,66 @@ import pytest
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
-from app.collectors.easyequities import EasyEquitiesCollector
+from app.collectors.easyequities import AccountLockedError, EasyEquitiesCollector
 from app.dashboard.portfolio import _sync_portfolio_from_easyequities, EXCLUDED_PORTFOLIO_SYMBOLS
+from app.models.notification import Notification
 from app.models.portfolio import Portfolio, PortfolioHolding
+from app.services.easyequities_sync import sync_portfolio_from_easyequities
+
+
+LOGIN_FORM_HTML = (
+    '<form id="loginForm" method="post">'
+    '<input name="Username" type="text">'
+    '<input name="Password" type="password">'
+    '<input name="IsUsernameProvided" type="hidden" value="False">'
+    '<input name="__RequestVerificationToken" type="hidden" value="tok">'
+    "</form>"
+)
+
+
+class _FakeResponse:
+    def __init__(self, status_code=200, text="", url="", json_payload=None, headers=None):
+        self.status_code = status_code
+        self.ok = status_code < 400
+        self.text = text
+        self.url = url
+        self._json = json_payload
+        self.headers = headers or {}
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise Exception(f"HTTP {self.status_code}")
+
+    def json(self):
+        return self._json
+
+
+class _FakeSession:
+    """Enough of requests.Session for _platform_login."""
+
+    def __init__(self, check_username_payload):
+        self._check_payload = check_username_payload
+
+    def get(self, url, **kwargs):
+        if "AccountOverview" in url:
+            return _FakeResponse(200, url=url)
+        if "callback" in url:
+            return _FakeResponse(200, "<html></html>", url)
+        return _FakeResponse(200, LOGIN_FORM_HTML, url)
+
+    def post(self, url, data=None, json=None, **kwargs):
+        if "CheckUsername" in url:
+            return _FakeResponse(200, url=url, json_payload=self._check_payload)
+        return _FakeResponse(
+            302, url=url, headers={"Location": "/connect/authorize/callback?x=1"}
+        )
+
+
+def _fake_client(session):
+    client = MagicMock()
+    client.session = session
+    client._url = lambda path: "https://platform.easyequities.io" + path
+    return client
 
 
 def _mock_amount_parser(value):
@@ -96,11 +153,93 @@ def test_get_all_holdings_aggregates_accounts(monkeypatch):
     collector = EasyEquitiesCollector()
     collector.enabled = True
     monkeypatch.setattr(collector, "_get_client", lambda: client)
+    monkeypatch.setattr(collector, "_platform_login", lambda client: None)
 
     result = collector.get_all_holdings()
     assert len(result) == 1
     assert result[0]["symbol"] == "NPN"
     assert result[0]["account_name"] == "ZAR"
+
+
+def test_platform_login_flags_locked_account():
+    collector = EasyEquitiesCollector()
+    session = _FakeSession({
+        "hasPasskey": False,
+        "accountLocked": True,
+        "message": "Unable to authenticate. Please check your email or try again later",
+    })
+    with pytest.raises(AccountLockedError):
+        collector._platform_login(_fake_client(session))
+    assert collector.account_locked is True
+
+
+def test_login_locked_account_fails_without_password_post():
+    collector = EasyEquitiesCollector()
+    collector.enabled = True
+    session = _FakeSession({
+        "hasPasskey": False,
+        "accountLocked": True,
+        "message": "Unable to authenticate. Please check your email or try again later",
+    })
+    password_posted = []
+    real_post = session.post
+
+    def tracking_post(url, **kwargs):
+        if "CheckUsername" not in url:
+            password_posted.append(url)
+        return real_post(url, **kwargs)
+
+    session.post = tracking_post
+    assert collector._login(_fake_client(session)) is False
+    assert collector.account_locked is True
+    assert "check your email" in collector.last_error
+    assert password_posted == []
+
+
+def test_login_success_clears_account_locked():
+    collector = EasyEquitiesCollector()
+    collector.account_locked = True
+    session = _FakeSession({"hasPasskey": False})
+    assert collector._login(_fake_client(session)) is True
+    assert collector.account_locked is False
+
+
+def test_sync_creates_notification_when_account_locked(db_session):
+    portfolio = Portfolio(name="Test Portfolio")
+    db_session.add(portfolio)
+    db_session.commit()
+
+    collector = MagicMock()
+    collector.get_all_holdings.return_value = None
+    collector.account_locked = True
+    collector.last_error = "EasyEquities login rejected: account is locked"
+
+    synced, raw = sync_portfolio_from_easyequities(db_session, portfolio.id, collector)
+
+    assert synced is None and raw == []
+    note = db_session.query(Notification).filter_by(
+        title="EasyEquities account locked"
+    ).first()
+    assert note is not None
+    assert "unlock" in note.message.lower()
+
+
+def test_sync_no_notification_on_plain_failure(db_session):
+    portfolio = Portfolio(name="Test Portfolio")
+    db_session.add(portfolio)
+    db_session.commit()
+
+    collector = MagicMock()
+    collector.get_all_holdings.return_value = None
+    collector.account_locked = False
+    collector.last_error = "connection reset"
+
+    synced, _raw = sync_portfolio_from_easyequities(db_session, portfolio.id, collector)
+
+    assert synced is None
+    assert db_session.query(Notification).filter_by(
+        title="EasyEquities account locked"
+    ).first() is None
 
 
 def test_sync_portfolio_aggregates_and_excludes(db_session):

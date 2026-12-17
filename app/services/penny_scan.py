@@ -2,15 +2,17 @@
 
 One batched Yahoo download (1y daily bars + dividends) for the curated
 candidates plus the user's tracked JSE stocks; each symbol under
-PENNY_PRICE_LIMIT gets stats and a heuristic potential score. The Penny
-Stocks page caches scan_penny_stocks(); the daily historical job calls
-run_near_low_alerts() to raise "near 52-week low" notifications.
+settings.penny_price_limit gets stats and a heuristic potential score. The
+Penny Stocks page caches scan_penny_stocks(); the daily historical job calls
+run_near_low_alerts() to raise "near 52-week low" notifications and persists
+the scan via save_scan_snapshot() so the page can serve it without a second
+download.
 """
+import json
 from datetime import date, datetime, timedelta, timezone
-from functools import lru_cache
 from typing import Optional
+from zoneinfo import ZoneInfo
 
-import numpy as np
 import pandas as pd
 import yfinance as yf
 from loguru import logger
@@ -20,6 +22,12 @@ from app.analytics.technical_indicators import TechnicalIndicators
 from app.collectors.jse_units import frame_to_rand
 from app.collectors.yfinance import JSE_PRICE_SCALE
 from app.config.settings import settings
+from app.utils.market_days import (
+    _easter_sunday,  # noqa: F401 - re-exported for tests
+    holidays_between,  # noqa: F401 - re-exported for callers/tests
+    sa_public_holidays,  # noqa: F401 - re-exported for tests
+    trading_sessions_between,
+)
 from app.models.base import utcnow_naive
 from app.models.notification import Notification
 from app.models.portfolio import (
@@ -29,10 +37,10 @@ from app.models.portfolio import (
     is_jse_tracked_account,
 )
 from app.models.stock import Stock
+from app.models.penny_scan_snapshot import PennyScanSnapshot
 from app.notifications.notification_service import NotificationService
 from app.utils.formatting import format_price
 
-PENNY_PRICE_LIMIT = 5.00
 MIN_HISTORY_ROWS = 30
 # Rows whose last trade is this many weekdays behind the market get the ⏸
 # marker - their Price is a stale close, not a live quote.
@@ -158,7 +166,12 @@ JSE_PENNY_CANDIDATES = {
 NEAR_LOW_COOLDOWN = timedelta(days=30)
 
 
-def scannable_db_stocks(db: Session) -> dict:
+def _holding_rows(db: Session) -> list:
+    """(symbol, account_type) rows - shared by the two stock-set queries."""
+    return db.query(PortfolioHolding.symbol, PortfolioHolding.account_type).all()
+
+
+def scannable_db_stocks(db: Session, holdings: Optional[list] = None) -> dict:
     """Active stored JSE stocks to scan alongside the curated list: symbol -> name.
 
     Index/forex symbols (containing '.' or '^'), Yahoo futures (NG=F, GC=F)
@@ -168,10 +181,10 @@ def scannable_db_stocks(db: Session) -> dict:
     "<symbol>.JO" wastes a slot or worse, resolves a different instrument
     that shares the ticker.
     """
+    rows = _holding_rows(db) if holdings is None else holdings
     non_jse_symbols = {
-        h.symbol
-        for h in db.query(PortfolioHolding.symbol, PortfolioHolding.account_type).all()
-        if not is_jse_tracked_account(h.account_type)
+        symbol for symbol, account_type in rows
+        if not is_jse_tracked_account(account_type)
     }
     return {
         s.symbol: s.name
@@ -181,15 +194,16 @@ def scannable_db_stocks(db: Session) -> dict:
     }
 
 
-def held_jse_symbols(db: Session) -> set:
+def held_jse_symbols(db: Session, holdings: Optional[list] = None) -> set:
     """JSE symbols actually held in real accounts - the page's ★, and exempt
     from the dormant filter on both the page and the near-low alerts."""
+    rows = _holding_rows(db) if holdings is None else holdings
     return {
-        h.symbol
-        for h in db.query(PortfolioHolding.symbol, PortfolioHolding.account_type).all()
-        if is_jse_tracked_account(h.account_type)
-        and h.account_type not in EXCLUDED_ACCOUNT_TYPES
-        and h.symbol not in EXCLUDED_PORTFOLIO_SYMBOLS
+        symbol
+        for symbol, account_type in rows
+        if is_jse_tracked_account(account_type)
+        and account_type not in EXCLUDED_ACCOUNT_TYPES
+        and symbol not in EXCLUDED_PORTFOLIO_SYMBOLS
     }
 
 
@@ -237,7 +251,14 @@ def scan_penny_stocks(extra_symbols: tuple = ()) -> tuple:
         if not _has_history(data, f"{symbol}.JO"):
             missing.append(symbol)
             continue
-        stats = _summarise_symbol(data, f"{symbol}.JO", symbol)
+        try:
+            stats = _summarise_symbol(data, f"{symbol}.JO", symbol)
+        except Exception as e:
+            # One malformed frame (missing Volume column, junk units, ...)
+            # must not take down the whole scan.
+            logger.warning(f"Penny scan: skipping {symbol} - {e.__class__.__name__}: {e}")
+            missing.append(symbol)
+            continue
         if stats:
             results.append(stats)
 
@@ -246,6 +267,16 @@ def scan_penny_stocks(extra_symbols: tuple = ()) -> tuple:
             f"Penny scan: no usable Yahoo data for {len(missing)}/{len(symbols)} "
             f"symbols: {', '.join(missing)}"
         )
+    if len(missing) == len(symbols):
+        # Wholesale failure - a feed outage or a systemic per-symbol bug (a
+        # stale updater running code from before penny_price_limit existed
+        # skipped all 111 on an AttributeError, 2026-11-26). That is a scan
+        # failure, not a market state: reporting it as an error keeps it out
+        # of the snapshot and the "no shares below the threshold" message.
+        return [], scanned_at, (
+            f"no usable history for any of the {len(symbols)} symbols scanned "
+            "(feed-wide failure, not a real market state)"
+        ), missing
     _apply_staleness(results)
     results.sort(key=lambda r: r["score"], reverse=True)
     return results, scanned_at, None, missing
@@ -266,75 +297,49 @@ def _last_trade_date(volume: pd.Series) -> Optional[str]:
     return traded.index[-1].strftime("%Y-%m-%d") if len(traded) else None
 
 
-def _apply_staleness(results: list) -> None:
+def _previous_trading_session(day: date) -> date:
+    """Latest JSE session strictly before `day` (weekday, not an SA holiday)."""
+    holidays = set(holidays_between(day - timedelta(days=14), day))
+    d = day - timedelta(days=1)
+    while d.weekday() >= 5 or d in holidays:
+        d -= timedelta(days=1)
+    return d
+
+
+def _apply_staleness(results: list, market_day: Optional[date] = None) -> None:
     """Stamp sessions_since_trade and blank Day % for rows that didn't trade.
 
-    The market's latest session is the newest bar across the whole scan, so
-    a symbol Yahoo stopped serving bars for is caught too, not just one with
-    zero-volume bars. A row that didn't trade on that session has no real
-    day change - its 0% (or a move from an older session) would read as a
-    live quote, so day_change becomes None. sessions_since_trade counts
-    JSE trading days (weekdays minus SA public holidays); None = no trade
-    in the year.
+    market_day is the session the feed should reflect: the newest bar across
+    the scan, but no older than the calendar's previous trading session.
+    Deriving it from the data alone can't tell a wholesale-stale feed from a
+    quiet market - if every .JO series is days behind, data-max still counts
+    staleness from that stale date. The calendar floor also handles the
+    weekend/holiday scan (yesterday's completed session is the expectation;
+    today's bar isn't due yet pre-open).
+
+    A row that didn't trade on that session has no real day change - its 0%
+    (or a move from an older session) would read as a live quote, so
+    day_change becomes None. sessions_since_trade counts JSE trading days
+    (weekdays minus SA public holidays); None = no trade in the year.
     """
     if not results:
         return
-    market_day = max(r["dates"][-1] for r in results)
+    if market_day is None:
+        today = datetime.now(timezone.utc).astimezone(
+            ZoneInfo(settings.scheduler_timezone)
+        ).date()
+        market_day = max(
+            date.fromisoformat(max(r["dates"][-1] for r in results)),
+            _previous_trading_session(today),
+        )
     for r in results:
         last = r.get("last_trade")
         r["sessions_since_trade"] = (
-            int(np.busday_count(last, market_day, holidays=_holidays_between(last, market_day)))
+            trading_sessions_between(date.fromisoformat(last), market_day)
             if last else None
         )
-        if last != market_day:
+        if last != market_day.isoformat():
             r["day_change"] = None
-
-
-# Fixed-date South African public holidays (Public Holidays Act 36 of 1994);
-# the JSE is closed on all of them. Good Friday and Family Day move with
-# Easter. One-off proclaimed days (election days, e.g.) aren't modelled -
-# they can only over-count by one session.
-_SA_FIXED_HOLIDAYS = (
-    (1, 1), (3, 21), (4, 27), (5, 1), (6, 16), (8, 9), (9, 24), (12, 16), (12, 25), (12, 26),
-)
-
-
-def _easter_sunday(year: int) -> date:
-    """Gregorian Easter (anonymous Gregorian / Meeus-Jones-Butcher algorithm)."""
-    a, b, c = year % 19, year // 100, year % 100
-    d, e = b // 4, b % 4
-    f = (b + 8) // 25
-    g = (b - f + 1) // 3
-    h = (19 * a + b - d - g + 15) % 30
-    i, k = c // 4, c % 4
-    l = (32 + 2 * e + 2 * i - h - k) % 7
-    m = (a + 11 * h + 22 * l) // 451
-    month = (h + l - 7 * m + 114) // 31
-    day = (h + l - 7 * m + 114) % 31 + 1
-    return date(year, month, day)
-
-
-@lru_cache(maxsize=None)
-def sa_public_holidays(year: int) -> frozenset:
-    """JSE-closed weekdays from South African public holidays in `year`.
-
-    A holiday on a Sunday makes the following Monday a holiday (s2(1) of
-    the Act) - unless that Monday already is one (Christmas on a Sunday:
-    the 26th is Day of Goodwill either way, no third day).
-    """
-    days = {date(year, m, d) for m, d in _SA_FIXED_HOLIDAYS}
-    easter = _easter_sunday(year)
-    days |= {easter - timedelta(days=2), easter + timedelta(days=1)}  # Good Friday, Family Day
-    for day in sorted(days):
-        if day.weekday() == 6:
-            days.add(day + timedelta(days=1))
-    return frozenset(d for d in days if d.weekday() < 5)
-
-
-def _holidays_between(start: str, end: str) -> list:
-    """Holiday dates for every year spanned by two YYYY-MM-DD strings."""
-    first, last = int(start[:4]), int(end[:4])
-    return sorted(d for y in range(first, last + 1) for d in sa_public_holidays(y))
 
 
 def is_stale(row: dict) -> bool:
@@ -365,13 +370,28 @@ def _summarise_symbol(data: pd.DataFrame, yf_symbol: str, symbol: str) -> Option
     volume = df["Volume"].fillna(0)
 
     current = float(close.iloc[-1])
-    if not (0 < current < PENNY_PRICE_LIMIT):
+    if not (0 < current < settings.penny_price_limit):
         return None
 
-    prev = float(close.iloc[-2]) if len(close) > 1 else current
+    # Day change = last session vs the previous trading day. iloc[-2] is not
+    # that once _drop_unit_glitches removed a bar in between (and a dropped
+    # glitch bar's close is junk anyway) - report no clean day change.
+    last_date = close.index[-1]
+    earlier = close[close.index < last_date]
+    day_change = None
+    if len(earlier) and trading_sessions_between(
+        earlier.index[-1].date(), last_date.date()
+    ) == 1:
+        prev = float(earlier.iloc[-1])
+        if prev:
+            day_change = (current - prev) / prev * 100
+
     low_52w = float(low.min())
     high_52w = float(high.max())
-    close_3m = float(close.iloc[-63]) if len(close) >= 63 else float(close.iloc[0])
+    # mom_3m needs ~3 months of bars; a fresh listing gets None rather than a
+    # shorter-window move masquerading as 3-month momentum.
+    close_3m = float(close.iloc[-63]) if len(close) >= 63 else None
+    mom_3m = ((current - close_3m) / close_3m * 100) if close_3m else None
 
     rsi = _last(TechnicalIndicators.calculate_rsi(close))
     macd_data = TechnicalIndicators.calculate_macd(close)
@@ -389,7 +409,7 @@ def _summarise_symbol(data: pd.DataFrame, yf_symbol: str, symbol: str) -> Option
     score = _potential_score(
         rsi=rsi, macd=macd_val, macd_signal=macd_sig, macd_hist=macd_hist,
         close=current, sma_20=sma_20, sma_50=sma_50,
-        mom_3m=((current - close_3m) / close_3m * 100) if close_3m else 0.0,
+        mom_3m=mom_3m,
         vol_recent=vol_recent, vol_base=vol_base,
     )
     # A great chart is worthless if you can't get out of the position.
@@ -397,12 +417,11 @@ def _summarise_symbol(data: pd.DataFrame, yf_symbol: str, symbol: str) -> Option
 
     off_low = ((current - low_52w) / low_52w * 100) if low_52w else 0.0
     off_high = ((current - high_52w) / high_52w * 100) if high_52w else 0.0
-    mom_3m = ((current - close_3m) / close_3m * 100) if close_3m else 0.0
 
     return {
         "symbol": symbol,
         "price": current,
-        "day_change": ((current - prev) / prev * 100) if prev else 0.0,
+        "day_change": day_change,
         "low_52w": low_52w,
         "high_52w": high_52w,
         "off_low": off_low,
@@ -530,10 +549,10 @@ def _setup_tag(rsi, macd_hist, off_low, close, sma_20, sma_50, mom_3m) -> str:
         return "Bounce · short"
     if (
         sma_20 is not None and sma_50 is not None
-        and close > sma_20 and close > sma_50 and mom_3m > 0
+        and close > sma_20 and close > sma_50 and (mom_3m or 0) > 0
     ):
         return "Trend · mid"
-    if sma_20 is not None and close < sma_20 and mom_3m < 0:
+    if sma_20 is not None and close < sma_20 and (mom_3m or 0) < 0:
         return "Weak"
     return "Watch"
 
@@ -559,7 +578,7 @@ def _potential_score(rsi, macd, macd_signal, macd_hist, close, sma_20, sma_50, m
         score += 10
     if sma_50 is not None and close > sma_50:
         score += 10
-    if mom_3m > 0:
+    if mom_3m is not None and mom_3m > 0:
         score += 10
     if vol_base > 0 and vol_recent > vol_base * VOLUME_RISE_RATIO:
         score += 10
@@ -656,21 +675,67 @@ def check_near_low_alerts(
     return created
 
 
+def save_scan_snapshot(db: Session, results: list, scanned_at: datetime, missing: list) -> None:
+    """Persist the scan so the dashboard serves it without a Yahoo download.
+
+    Writers: the updater's daily near-low job and the page's Rescan. A write
+    failure must not break either - a missing snapshot just means a live scan.
+    """
+    try:
+        payload = json.dumps({"results": results, "missing": missing})
+        naive = scanned_at.astimezone(timezone.utc).replace(tzinfo=None)
+        row = db.query(PennyScanSnapshot).filter(PennyScanSnapshot.id == 1).first()
+        if row is None:
+            db.add(PennyScanSnapshot(id=1, scanned_at=naive, payload=payload))
+        else:
+            row.scanned_at = naive
+            row.payload = payload
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"Could not persist penny scan snapshot: {e}")
+
+
+def load_scan_snapshot(db: Session) -> Optional[tuple]:
+    """(results, scanned_at-aware, missing) or None when absent/corrupt.
+
+    Rows above the current price limit are dropped - a stale snapshot taken
+    before PENNY_PRICE_LIMIT was lowered must not resurface them.
+    """
+    row = db.query(PennyScanSnapshot).filter(PennyScanSnapshot.id == 1).first()
+    if row is None or not row.payload:
+        return None
+    try:
+        data = json.loads(row.payload)
+    except ValueError:
+        return None
+    results = [
+        r for r in data.get("results") or []
+        if r.get("price") and r["price"] < settings.penny_price_limit
+    ]
+    scanned_at = row.scanned_at.replace(tzinfo=timezone.utc) if row.scanned_at else None
+    return results, scanned_at, data.get("missing") or []
+
+
 def run_near_low_alerts(db: Session) -> int:
     """Scan and alert - called by the updater's daily historical job.
 
     Raises when the scan itself fails so the caller can log it; returns 0
-    when disabled (PENNY_LOW_ALERT_ENABLED / YFINANCE_ENABLED).
+    when disabled (PENNY_LOW_ALERT_ENABLED / YFINANCE_ENABLED). The scan is
+    also persisted as the dashboard's snapshot, so the page reuses this
+    download instead of running its own.
     """
     if not settings.penny_low_alert_enabled or not settings.yfinance_enabled:
         return 0
-    db_stocks = scannable_db_stocks(db)
-    results, _, error, _missing = scan_penny_stocks(extra_scan_symbols(db_stocks))
+    holdings = _holding_rows(db)
+    db_stocks = scannable_db_stocks(db, holdings)
+    results, scanned_at, error, missing = scan_penny_stocks(extra_scan_symbols(db_stocks))
     if error:
         raise RuntimeError(f"penny scan failed: {error}")
+    save_scan_snapshot(db, results, scanned_at, missing)
     names = {**JSE_PENNY_CANDIDATES, **db_stocks}
     created = check_near_low_alerts(
-        db, results, settings.penny_low_alert_pct, names, frozenset(held_jse_symbols(db)),
+        db, results, settings.penny_low_alert_pct, names, frozenset(held_jse_symbols(db, holdings)),
     )
     logger.info(
         f"Penny near-52w-low check: {len(results)} scanned, {created} new alert(s) "

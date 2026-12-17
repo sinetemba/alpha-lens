@@ -112,6 +112,7 @@ def update_holding_values(
     db: Session,
     holdings: list,
     price_lookup: Callable = get_latest_and_previous_prices,
+    incomes: Optional[dict] = None,
 ) -> None:
     """Update current values for holdings from the latest stored prices.
 
@@ -135,8 +136,9 @@ def update_holding_values(
 
     # Dividend income per holding - same attribution as the Dividends page:
     # shares actually held just before each ex-date (see
-    # dividend_income_by_holding).
-    incomes = dividend_income_by_holding(db, jse_holdings)
+    # dividend_income_by_holding). Callers may pass a precomputed/cached map.
+    if incomes is None:
+        incomes = dividend_income_by_holding(db, jse_holdings)
 
     for holding in jse_holdings:
         latest = latest_by_symbol.get(holding.symbol)

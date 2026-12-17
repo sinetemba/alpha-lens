@@ -112,3 +112,26 @@ def test_page_renders_without_exception(page, smoke_db, monkeypatch):
     # A rerun (any widget interaction) must not crash either.
     at.run()
     assert not at.exception, [e.value for e in at.exception]
+
+
+def test_action_needed_alert_survives_beyond_page_50(smoke_db, monkeypatch):
+    """An unread decision alert older than the page's 50 newest must still
+    pin on top - it used to be found only inside the loaded page slice."""
+    from conftest import patch_global_sessions
+    engine = create_engine(smoke_db)
+    patch_global_sessions(monkeypatch, engine, sessionmaker(bind=engine))
+    from app.models.notification import Notification
+    db = sessionmaker(bind=engine)()
+    db.add(Notification(type="sens", title="Action may be needed - GPL: offer",
+                        message="offer", is_sent=True, created_at=datetime(2026, 11, 1)))
+    for i in range(60):
+        db.add(Notification(type="price", title=f"Price move {i}", message="x",
+                            is_sent=True, created_at=datetime(2026, 11, 26)))
+    db.commit()
+    db.close()
+
+    monkeypatch.setenv("PAGE", "notifications:show_notifications")
+    monkeypatch.setenv("SMOKE_DB", smoke_db)
+    at = AppTest.from_file(SCRIPT, default_timeout=120).run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any("May need a decision" in m.value for m in at.markdown)

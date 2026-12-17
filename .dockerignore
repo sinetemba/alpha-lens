@@ -1,0 +1,14 @@
+# Secrets and local state must never reach the image: .gitignore does NOT
+# cover `COPY . .` - without this file the image ships .env credentials and
+# the whole data/ directory (holdings DB, backups, logs).
+.git
+.env
+.env.*
+!.env.example
+data/
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+.streamlit/

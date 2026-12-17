@@ -251,6 +251,31 @@ class YFinanceCollector:
         except Exception as e:
             logger.error(f"Error getting info for {symbol}: {e}")
             return None
+
+    def get_meta_price_rand(self, symbol: str) -> Optional[float]:
+        """Yahoo's live `regularMarketPrice` for a JSE symbol, in Rand.
+
+        Comes from the ticker meta, not the history series - so it anchors
+        a first-ingested series whose per-bar unit conversion may be off by
+        100x when Yahoo served the whole history in Rand (collectors/
+        jse_units.py assumes the latest stretch is cents). None when the
+        meta is unavailable or the currency is not ZAc/ZAR.
+        """
+        info = self.get_info(symbol)
+        if not isinstance(info, dict):
+            return None
+        try:
+            price = float(info.get("regularMarketPrice") or info.get("previousClose"))
+        except (TypeError, ValueError):
+            return None
+        if not price or price <= 0:
+            return None
+        currency = (info.get("currency") or "").upper()
+        if currency == "ZAC":
+            return price / 100
+        if currency == "ZAR":
+            return price
+        return None
     
     def get_news(self, symbol: str) -> Optional[List[Dict]]:
         """Get latest Yahoo Finance news for a symbol.

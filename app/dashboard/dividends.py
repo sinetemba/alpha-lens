@@ -170,7 +170,9 @@ def show_dividends(db: Session):
         # Sub-R1 amounts keep up to 4 decimals (R 0.0525), others 2 (R 6.10).
         st.dataframe(
             style_price_columns(
-                dividends_table.style, dividends_table, price_cols=("Amount (per share)",),
+                dividends_table.style, dividends_table,
+                price_cols=("Amount (per share)",),
+                currencies="Currency",  # a USD dividend is not "R ..."
             ),
             width="stretch",
             hide_index=True,
@@ -209,6 +211,11 @@ def show_dividends(db: Session):
             },
         )
         render_csv_download(income_table, "dividend_income", key="dividend_income_csv")
+        st.caption(
+            "Income counts payouts since each holding's tracked purchase date - "
+            "for EasyEquities-synced holdings that is the first sync, not the "
+            "real acquisition date (EasyEquities doesn't expose it)."
+        )
     else:
         st.info("No holdings found. Add holdings on the Portfolio page first.")
 

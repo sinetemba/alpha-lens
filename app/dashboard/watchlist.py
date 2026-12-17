@@ -1,12 +1,19 @@
 import pandas as pd
 import streamlit as st
+from datetime import datetime
+from typing import Optional
+from zoneinfo import ZoneInfo
 from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
+from app.config.settings import settings
 from app.models.stock import Stock, StockPrice
 from app.models.watchlist import WatchlistItem
 from sqlalchemy.exc import IntegrityError
 from app.models.portfolio import PortfolioHolding
+from app.services.penny_scan import STALE_SESSIONS
+from app.utils.market_days import trading_sessions_between
 from app.dashboard.utils import (
+    CENTS_CONVERSION_RATIO,
     format_stock_label,
     style_price_columns,
     render_csv_download,
@@ -17,6 +24,77 @@ from app.dashboard.utils import (
 from app.dashboard.home import _get_latest_and_previous_prices
 from app.dashboard.portfolio import EXCLUDED_ACCOUNT_TYPES
 from loguru import logger
+
+
+def _latest_close_for(db: Session, symbol: str) -> Optional[float]:
+    row = db.query(StockPrice.close_price).filter(
+        StockPrice.symbol == symbol,
+        StockPrice.close_price.isnot(None),
+    ).order_by(StockPrice.timestamp.desc()).first()
+    return row[0] if row else None
+
+
+def _cents_guard_prices(values: dict, latest_close: Optional[float]) -> tuple:
+    """Divide entries that look like cents-typed values by 100, in place.
+
+    Returns (values, converted_labels). Skipped without a reference close -
+    a brand-new symbol has nothing to compare against.
+    """
+    converted = []
+    if latest_close:
+        for label, value in values.items():
+            if value and value > latest_close * CENTS_CONVERSION_RATIO:
+                values[label] = value / 100
+                converted.append(label)
+    return values, converted
+
+
+def _crossed_level_notes(values: dict, latest_close: Optional[float]) -> list:
+    """Notes for alert levels that are already crossed - they will fire on
+    the next price check, which is usually a typo not intent."""
+    notes = []
+    if not latest_close:
+        return notes
+    if values.get("target_price") and values["target_price"] <= latest_close:
+        notes.append("target is already at/below the current price")
+    if values.get("stop_loss") and values["stop_loss"] >= latest_close:
+        notes.append("stop loss is already at/above the current price")
+    return notes
+
+
+def _sessions_since_last_trade(latest, market_day=None) -> Optional[int]:
+    """JSE sessions since the symbol's newest stored close - None when there
+    is no market data at all. `market_day` is for tests."""
+    if not latest or not latest.timestamp:
+        return None
+    today = market_day or datetime.now(ZoneInfo(settings.scheduler_timezone)).date()
+    return trading_sessions_between(latest.timestamp.date(), today)
+
+
+def _alert_summary(item: WatchlistItem) -> str:
+    """Compact armed-alerts cell, e.g. '🎯R54 · 🛑R40 · 🔔±5% · 📰'."""
+    bits = []
+    if item.target_price:
+        bits.append(f"🎯R{item.target_price:g}")
+    if item.stop_loss:
+        bits.append(f"🛑R{item.stop_loss:g}")
+    if item.notify_price_increase or item.notify_price_decrease:
+        bits.append(f"🔔±{item.price_change_threshold:g}%")
+    if item.notify_news:
+        bits.append("📰")
+    return " · ".join(bits)
+
+
+def _row_current_price(latest, holding) -> Optional[float]:
+    """The row's current price: the tracked market close, so the table and
+    the summary metrics count against the same number. A holding's stored
+    current_price is only a fallback for symbols with no market data at all
+    (e.g. a manually added holding that was never priced)."""
+    if latest and latest.close_price is not None:
+        return latest.close_price
+    if holding and holding.current_price is not None:
+        return holding.current_price
+    return None
 
 
 def show_watchlist(db: Session):
@@ -44,21 +122,40 @@ def show_watchlist(db: Session):
             symbol = render_symbol_search(db, key="watchlist_add")
         
         with col2:
-            target_price = st.number_input("Target Price", min_value=0.0, step=0.01)
-        
-        purchase_price = st.number_input("Purchase Price", min_value=0.0, step=0.01)
-        stop_loss = st.number_input("Stop Loss", min_value=0.0, step=0.01)
+            target_price = st.number_input(
+                "Target Price (R)", min_value=0.0, step=0.01, format="%.4g",
+                help="Enter 0 to leave unset.",
+            )
+
+        purchase_price = st.number_input(
+            "Purchase Price (R)", min_value=0.0, step=0.01, format="%.4g",
+            help="What you paid per share - used for the Gain/Loss column when you don't hold it. Enter 0 to leave unset.",
+        )
+        stop_loss = st.number_input(
+            "Stop Loss (R)", min_value=0.0, step=0.01, format="%.4g",
+            help="Enter 0 to leave unset.",
+        )
         alert_move = st.checkbox("Alert me on a daily move beyond a threshold")
         move_threshold = st.number_input(
             "Move threshold %", min_value=0.5, max_value=50.0, value=5.0, step=0.5
         ) if alert_move else 5.0
+        alert_news = st.checkbox("Alert me on news about this stock", value=True)
         notes = st.text_area("Notes")
 
         if st.button("Add to Watchlist"):
             if symbol:
+                # Cents-vs-Rand guard (same convention as the portfolio add):
+                # values far above the latest close are almost certainly
+                # cents - "5400" for a R54 target silently disabled its alert.
+                latest_close = _latest_close_for(db, symbol)
+                values, cents_converted = _cents_guard_prices(
+                    {"Target Price": target_price, "Purchase Price": purchase_price,
+                     "Stop Loss": stop_loss}, latest_close)
+                target_price, purchase_price, stop_loss = (
+                    values["Target Price"], values["Purchase Price"], values["Stop Loss"])
                 saved = _add_to_watchlist(
                     db, symbol, target_price, purchase_price, stop_loss, notes,
-                    alert_move, move_threshold,
+                    alert_move, move_threshold, alert_news,
                 )
                 if saved is None:
                     st.warning(f"{symbol} is already on your watchlist.")
@@ -66,16 +163,30 @@ def show_watchlist(db: Session):
                     # Show the result via a post-rerun flash: st.rerun() wipes
                     # messages rendered in this run, so a same-run st.success
                     # would never be seen.
-                    if saved == 0:
+                    saved_count, has_prices = saved
+                    if saved_count == 0 and not has_prices:
                         st.session_state["watchlist_add_flash"] = (
                             "warning",
                             f"Added {symbol}, but no price history could be fetched - "
                             "double-check that the ticker is correct.",
                         )
                     else:
-                        st.session_state["watchlist_add_flash"] = (
-                            "success", f"Added {symbol} to watchlist!"
+                        message = f"Added {symbol} to watchlist!"
+                        if cents_converted:
+                            message += (
+                                f" {', '.join(cents_converted)} looked like "
+                                "cents - stored /100."
+                            )
+                        crossed = _crossed_level_notes(
+                            {"target_price": target_price, "stop_loss": stop_loss},
+                            latest_close,
                         )
+                        if crossed:
+                            message += (
+                                f" Note: {'; '.join(crossed)} - "
+                                "it will alert on the next price check."
+                            )
+                        st.session_state["watchlist_add_flash"] = ("success", message)
                     st.rerun()
             else:
                 st.error("Please enter a stock symbol.")
@@ -97,30 +208,9 @@ def show_watchlist(db: Session):
     prices = _get_latest_and_previous_prices(db, [item.symbol for item in watchlist_items])
     prices = _backfill_missing_prices(db, watchlist_items, prices)
 
-    above_target = 0
-    below_stop = 0
-    for item in watchlist_items:
-        latest, _ = prices.get(item.symbol, (None, None))
-        if latest and latest.close_price:
-            if item.target_price and latest.close_price >= item.target_price:
-                above_target += 1
-            if item.stop_loss and latest.close_price <= item.stop_loss:
-                below_stop += 1
-
-    col1, col2, col3 = st.columns(3)
-    
-    with col1:
-        st.metric("Total Stocks", len(watchlist_items))
-    
-    with col2:
-        st.metric("Above Target", above_target)
-    
-    with col3:
-        st.metric("Below Stop Loss", below_stop)
-    
-    st.markdown("---")
-    
-    # Aggregate local portfolio holdings for the watchlisted symbols
+    # Aggregate local portfolio holdings for the watchlisted symbols. The
+    # stored current_price is only a fallback for symbols with no market
+    # data - the tracked market close leads (see _row_current_price).
     holdings = db.query(
         PortfolioHolding.symbol,
         func.sum(PortfolioHolding.quantity).label("quantity"),
@@ -136,28 +226,49 @@ def show_watchlist(db: Session):
     ).group_by(PortfolioHolding.symbol).all()
     holdings_by_symbol = {h.symbol: h for h in holdings}
 
+    # Counts and rows both use _row_current_price - they used to disagree
+    # (metrics read the market close, rows preferred max(holding price)).
+    above_target = 0
+    below_stop = 0
+    for item in watchlist_items:
+        latest, _ = prices.get(item.symbol, (None, None))
+        current_price = _row_current_price(latest, holdings_by_symbol.get(item.symbol))
+        if current_price is not None:
+            if item.target_price and current_price >= item.target_price:
+                above_target += 1
+            if item.stop_loss and current_price <= item.stop_loss:
+                below_stop += 1
+
+    col1, col2, col3 = st.columns(3)
+    
+    with col1:
+        st.metric("Total Stocks", len(watchlist_items))
+    
+    with col2:
+        st.metric("Above Target", above_target)
+    
+    with col3:
+        st.metric("Below Stop Loss", below_stop)
+    
+    st.markdown("---")
+
     # Watchlist table
     st.subheader("Your Watchlist")
     filter_choice = st.radio(
         "Filter",
-        ["All", "Above Target", "Gain", "Loss"],
+        ["All", "Above Target", "Below Stop Loss", "Gain", "Loss"],
         index=0,
         horizontal=True,
         key="watchlist_filter",
     )
 
     data = []
+    market_day = datetime.now(ZoneInfo(settings.scheduler_timezone)).date()
     for item in watchlist_items:
         latest, prev = prices.get(item.symbol, (None, None))
         holding = holdings_by_symbol.get(item.symbol)
 
-        # Prefer local holding current price, fall back to latest market price
-        if holding and holding.current_price is not None:
-            current_price = holding.current_price
-        elif latest:
-            current_price = latest.close_price
-        else:
-            current_price = None
+        current_price = _row_current_price(latest, holding)
 
         # Use holding purchase price (weighted avg) if available, else the stored watchlist value
         if holding and holding.quantity:
@@ -186,8 +297,10 @@ def show_watchlist(db: Session):
         # Keep these numeric (not pre-formatted strings) so the interactive
         # table sorts them by value, not lexicographically - NumberColumn
         # below handles the "R "/"%" display formatting.
+        stale = _sessions_since_last_trade(latest, market_day)
         data.append({
-            "Symbol": format_stock_label(item.symbol, item.stock.name if item.stock else None),
+            "Symbol": ("⏸ " if stale is not None and stale > STALE_SESSIONS else "")
+            + format_stock_label(item.symbol, item.stock.name if item.stock else None),
             "Current Price": current_price,
             "Change": daily_change,
             "Change %": daily_change_pct,
@@ -203,16 +316,26 @@ def show_watchlist(db: Session):
             "Stop Loss": item.stop_loss,
             "Gain/Loss": gain_loss,
             "Gain/Loss %": gain_loss_pct,
+            "Alerts": _alert_summary(item),
+            "Notes": item.notes or "",
+            # Hidden flag for the below-stop-loss filter + dark-red styling.
+            "_below_stop": bool(
+                item.stop_loss and current_price is not None
+                and current_price <= item.stop_loss
+            ),
         })
 
-    # Filter categories match the row styling: "Above Target" rows render
-    # darkgreen, gain rows green, loss rows red (None/zero = no data/break-even,
-    # only visible under "All").
+    # Filter categories match the row styling: below-stop-loss rows render
+    # dark red, at/above target darkgreen, gain rows green, loss rows red
+    # (None/zero = no data/break-even, only visible under "All").
     above_target = lambda r: r["To Target %"] is not None and r["To Target %"] >= 0
+    below_stop = lambda r: r["_below_stop"]
     if filter_choice == "Above Target":
         data = [r for r in data if above_target(r)]
+    elif filter_choice == "Below Stop Loss":
+        data = [r for r in data if below_stop(r)]
     elif filter_choice == "Gain":
-        data = [r for r in data if not above_target(r) and (r["Gain/Loss"] or 0) > 0]
+        data = [r for r in data if not above_target(r) and not below_stop(r) and (r["Gain/Loss"] or 0) > 0]
     elif filter_choice == "Loss":
         data = [r for r in data if (r["Gain/Loss"] or 0) < 0]
 
@@ -233,7 +356,14 @@ def show_watchlist(db: Session):
             width="stretch",
             hide_index=True,
             column_config={
-                "Symbol": st.column_config.TextColumn("Symbol", help="Ticker symbol and company name."),
+                "Symbol": st.column_config.TextColumn(
+                    "Symbol",
+                    help=(
+                        "Ticker symbol and company name. "
+                        f"⏸ = no trade in the last {STALE_SESSIONS}+ sessions - "
+                        "the price shown is the last close, not a live quote."
+                    ),
+                ),
                 "Current Price": st.column_config.NumberColumn("Current Price", help="Latest market price per share."),
                 "Change": st.column_config.NumberColumn("Change", help="Rand change since the previous close."),
                 "Change %": st.column_config.NumberColumn("Change %", format="%+.2f%%", help="Percentage change since the previous close."),
@@ -243,10 +373,20 @@ def show_watchlist(db: Session):
                 "Stop Loss": st.column_config.NumberColumn("Stop Loss", help="Stop loss price for this stock."),
                 "Gain/Loss": st.column_config.NumberColumn("Gain/Loss", help="Current price less purchase price."),
                 "Gain/Loss %": st.column_config.NumberColumn("Gain/Loss %", format="%+.2f%%", help="Gain or loss as a percentage of purchase price."),
+                "Alerts": st.column_config.TextColumn(
+                    "Alerts",
+                    help=(
+                        "Notifications armed for this stock: 🎯 target reached, "
+                        "🛑 stop loss hit, 🔔 daily move beyond the threshold, "
+                        "📰 news. Blank = no alerts armed."
+                    ),
+                ),
+                "Notes": st.column_config.TextColumn("Notes", help="Your notes from the Add/Edit form."),
             },
         )
         st.markdown(
             "**Legend:** "
+            '<span style="background-color: #7f1d1d; color: white; padding: 2px 8px; border-radius: 4px;">Below stop loss</span> '
             '<span style="background-color: darkgreen; color: white; padding: 2px 8px; border-radius: 4px;">At/above target</span> '
             '<span style="background-color: #dcfce7; color: #1f2937; padding: 2px 8px; border-radius: 4px;">Gain</span> '
             '<span style="background-color: #fee2e2; color: #1f2937; padding: 2px 8px; border-radius: 4px;">Loss</span> '
@@ -260,11 +400,11 @@ def show_watchlist(db: Session):
     st.markdown("---")
 
     # Edit target / stop loss
-    with st.expander("✏️ Edit Target / Stop Loss"):
+    with st.expander("✏️ Edit Target / Stop Loss / Alerts"):
         watchlist_names = {item.symbol: item.stock.name if item.stock else None for item in watchlist_items}
         symbol_to_edit = st.selectbox(
             "Select stock",
-            [item.symbol for item in watchlist_items],
+            sorted(item.symbol for item in watchlist_items),
             format_func=lambda s: format_stock_label(s, watchlist_names.get(s)),
             key="edit_watchlist_symbol",
         )
@@ -276,7 +416,9 @@ def show_watchlist(db: Session):
                 "Target Price",
                 min_value=0.0,
                 step=0.01,
+                format="%.4g",
                 value=item_to_edit.target_price or 0.0 if item_to_edit else 0.0,
+                help="Enter 0 to clear.",
                 key=f"edit_target_{symbol_to_edit}",
             )
         with col2:
@@ -284,9 +426,20 @@ def show_watchlist(db: Session):
                 "Stop Loss",
                 min_value=0.0,
                 step=0.01,
+                format="%.4g",
                 value=item_to_edit.stop_loss or 0.0 if item_to_edit else 0.0,
+                help="Enter 0 to clear.",
                 key=f"edit_stop_{symbol_to_edit}",
             )
+        new_purchase = st.number_input(
+            "Purchase Price",
+            min_value=0.0,
+            step=0.01,
+            format="%.4g",
+            value=item_to_edit.purchase_price or 0.0 if item_to_edit else 0.0,
+            help="What you paid per share - used for Gain/Loss when you don't hold the stock. Enter 0 to clear.",
+            key=f"edit_purchase_{symbol_to_edit}",
+        )
 
         alert_move_edit = st.checkbox(
             "Alert me on a daily move beyond a threshold",
@@ -304,6 +457,11 @@ def show_watchlist(db: Session):
             step=0.5,
             key=f"edit_threshold_{symbol_to_edit}",
         ) if alert_move_edit else 5.0
+        alert_news_edit = st.checkbox(
+            "Alert me on news about this stock",
+            value=bool(item_to_edit and item_to_edit.notify_news),
+            key=f"edit_news_{symbol_to_edit}",
+        )
         new_notes = st.text_area(
             "Notes",
             value=item_to_edit.notes or "" if item_to_edit else "",
@@ -311,13 +469,41 @@ def show_watchlist(db: Session):
         )
 
         if st.button("Update") and item_to_edit:
-            _edit_watchlist_item(
-                db, item_to_edit.symbol, new_target, new_stop,
-                alert_move_edit, move_threshold_edit, new_notes,
+            # Same cents guard as the add path: an unconverted typo here
+            # is worse than a dead alert - a stop stored above the current
+            # price (or a target below it) fires a false alert next check.
+            latest_close = _latest_close_for(db, item_to_edit.symbol)
+            values, cents_converted = _cents_guard_prices(
+                {"Target Price": new_target, "Stop Loss": new_stop,
+                 "Purchase Price": new_purchase}, latest_close)
+            new_target, new_stop, new_purchase = (
+                values["Target Price"], values["Stop Loss"], values["Purchase Price"])
+            updated = _edit_watchlist_item(
+                db, item_to_edit.symbol, new_target, new_stop, new_purchase,
+                alert_move_edit, move_threshold_edit, new_notes, alert_news_edit,
             )
-            st.session_state["watchlist_add_flash"] = (
-                "success", f"Updated {item_to_edit.symbol}."
-            )
+            if updated:
+                message = f"Updated {item_to_edit.symbol}."
+                if cents_converted:
+                    message += (
+                        f" {', '.join(cents_converted)} looked like "
+                        "cents - stored /100."
+                    )
+                crossed = _crossed_level_notes(
+                    {"target_price": new_target, "stop_loss": new_stop},
+                    latest_close,
+                )
+                if crossed:
+                    message += (
+                        f" Note: {'; '.join(crossed)} - "
+                        "it will alert on the next price check."
+                    )
+                st.session_state["watchlist_add_flash"] = ("success", message)
+            else:
+                st.session_state["watchlist_add_flash"] = (
+                    "warning",
+                    f"Could not update {item_to_edit.symbol} - it is no longer on the watchlist.",
+                )
             st.rerun()
 
     st.markdown("---")
@@ -326,7 +512,7 @@ def show_watchlist(db: Session):
     st.subheader("Remove from Watchlist")
     symbols_to_remove = st.multiselect(
         "Select stocks to remove",
-        [item.symbol for item in watchlist_items],
+        sorted(item.symbol for item in watchlist_items),
         format_func=lambda s: format_stock_label(s, watchlist_names.get(s))
     )
 
@@ -361,11 +547,14 @@ def _add_to_watchlist(
     notes: str,
     notify_move: bool = False,
     move_threshold: float = 5.0,
-) -> int | None:
+    notify_news: bool = True,
+) -> tuple | None:
     """Add a stock to the watchlist.
 
-    Returns the number of price points backfilled, or None when the symbol is
-    already on the watchlist (nothing was added).
+    Returns (price points backfilled, has_prices) - the caller only warns
+    "no price history" when the symbol still has no stored prices, so a
+    re-added up-to-date ticker isn't reported as a bad one. Returns None
+    when the symbol is already on the watchlist (nothing was added).
     """
     # Check if already in watchlist
     existing = db.query(WatchlistItem).filter(
@@ -406,6 +595,7 @@ def _add_to_watchlist(
         notify_price_increase=notify_move,
         notify_price_decrease=notify_move,
         price_change_threshold=move_threshold,
+        notify_news=notify_news,
     )
 
     db.add(item)
@@ -446,7 +636,7 @@ def _add_to_watchlist(
     # just-added (or reactivated) stock shows up immediately.
     from app.dashboard.company import _get_active_stocks
     _get_active_stocks.clear()
-    return saved
+    return saved, has_prices
 
 
 def _remove_from_watchlist(db: Session, symbols: list):
@@ -462,11 +652,13 @@ def _edit_watchlist_item(
     symbol: str,
     target_price: float,
     stop_loss: float,
+    purchase_price: float = 0.0,
     notify_move: bool = False,
     move_threshold: float = 5.0,
     notes: str = "",
-):
-    """Update a watchlist item's target/stop-loss, alert preferences and notes."""
+    notify_news: Optional[bool] = None,
+) -> bool:
+    """Update a watchlist item's levels, alert preferences, price and notes."""
     item = db.query(WatchlistItem).filter(
         WatchlistItem.symbol == symbol,
         WatchlistItem.is_active == True,
@@ -474,18 +666,22 @@ def _edit_watchlist_item(
 
     if not item:
         logger.warning(f"Cannot edit {symbol}: not in watchlist")
-        return
+        return False
 
     item.target_price = target_price if target_price > 0 else None
     item.stop_loss = stop_loss if stop_loss > 0 else None
+    item.purchase_price = purchase_price if purchase_price > 0 else None
     item.notify_price_increase = notify_move
     item.notify_price_decrease = notify_move
     # Only overwrite the threshold when alerts are on - editing with the
     # checkbox off must not silently reset a stored custom threshold to 5.0.
     if notify_move:
         item.price_change_threshold = move_threshold
+    if notify_news is not None:
+        item.notify_news = notify_news
     item.notes = notes or None
     db.commit()
+    return True
 
 
 def _backfill_missing_prices(db: Session, watchlist_items: list, prices: dict) -> dict:
@@ -537,7 +733,10 @@ def _backfill_missing_prices(db: Session, watchlist_items: list, prices: dict) -
 
 
 def _style_watchlist_row(row: pd.Series) -> list[str]:
-    """Colour a watchlist row darkgreen when the current price is at/above target."""
+    """Row colour: a breached stop loss (dark red) outranks a reached target
+    (dark green); otherwise the gain/loss shading applies."""
+    if row.get("_below_stop"):
+        return ["background-color: #7f1d1d; color: white"] * len(row)
     to_target = row.get("To Target %")
     if to_target is not None and to_target >= 0:
         return ["background-color: darkgreen; color: white"] * len(row)

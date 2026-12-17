@@ -21,6 +21,17 @@ class AuthError(Exception):
     """Login rejected - credentials/account problem. Never retried."""
 
 
+class AccountLockedError(AuthError):
+    """EasyEquities reports the account itself is locked.
+
+    The identity server's /Passkey/CheckUsername returns accountLocked=true
+    ("Unable to authenticate. Please check your email or try again later") -
+    EE locked/flagged the account and emailed the user, so the fix is
+    account-side, not a retry. Surfaced on collector.account_locked so the
+    dashboard can explain it instead of showing a generic sync failure.
+    """
+
+
 def _is_auth_failure(e: Exception) -> bool:
     """True when a client.login() exception smells like rejected credentials."""
     msg = str(e).lower()
@@ -49,6 +60,7 @@ class EasyEquitiesCollector:
         self._last_funds_raw: Dict[str, Any] = {}
         self._client: Any | None = None
         self._client_authenticated = False
+        self.account_locked = False
 
     def _call_with_retry(self, label: str, fn):
         """Run a callable with exponential-backoff retries.
@@ -143,7 +155,9 @@ class EasyEquitiesCollector:
 
         def _do_login():
             try:
-                client.login(username=self.username, password=self.password)
+                self._platform_login(client)
+            except AuthError:
+                raise
             except Exception as e:
                 if _is_auth_failure(e):
                     # Class name only - the raw exception can echo response
@@ -157,7 +171,101 @@ class EasyEquitiesCollector:
         if success:
             self._client = client
             self._client_authenticated = True
+            self.account_locked = False
         return success
+
+    def _platform_login(self, client) -> None:
+        """Run EasyEquities' OIDC login flow on the client's session.
+
+        The easy-equities-client package posts to the retired
+        {platform}/Account/SignIn endpoint - EE moved authentication to
+        identity.openeasy.io (OIDC + optional passkey), so the browser flow
+        runs here instead: platform root -> identity login form -> POST ->
+        OIDC callback -> optional auto-submit form -> platform. Success is
+        verified by AccountOverview rendering instead of redirecting to login.
+        Raises AuthError on rejected credentials so the retry loop stays out.
+        """
+        import urllib.parse
+        from bs4 import BeautifulSoup
+        from easy_equities_client import constants
+
+        session = client.session
+        r = session.get(client._url("/"), timeout=30, allow_redirects=True)
+        r.raise_for_status()
+
+        soup = BeautifulSoup(r.text, "html.parser")
+        form = soup.find("form", id="loginForm") or soup.find("form")
+        if form is None or not form.find("input", attrs={"name": "Password"}):
+            raise Exception("login form not found on EasyEquities sign-in page")
+        data = {i["name"]: i.get("value") or ""
+                for i in form.find_all("input") if i.get("name")}
+        user_field = next(
+            (c for c in ("Username", "UserName", "UserIdentifier", "Email")
+             if c in data), None)
+        if user_field is None:
+            raise Exception("username field not found on EasyEquities login form")
+        data[user_field] = self.username
+        data["Password"] = self.password
+        if "IsUsernameProvided" in data:
+            # Two-step form (username -> password); single POST supplies both.
+            data["IsUsernameProvided"] = "true"
+        data["button"] = "login"
+
+        post_url = urllib.parse.urljoin(r.url, form.get("action") or "")
+
+        # Mirror the browser's "Continue" step: fidoLogin.js asks the identity
+        # server whether the account may log in at all BEFORE the password is
+        # sent. A locked account gets accountLocked=true ("Unable to
+        # authenticate. Please check your email or try again later") - fail
+        # fast rather than POSTing a password against a locked account.
+        try:
+            probe = session.post(
+                urllib.parse.urljoin(post_url, "/Passkey/CheckUsername"),
+                json={"username": self.username}, timeout=30)
+            payload = probe.json() if probe.ok else {}
+        except Exception:
+            payload = {}
+        if payload.get("accountLocked"):
+            self.account_locked = True
+            raise AccountLockedError(
+                "EasyEquities login rejected: "
+                + (payload.get("message") or "account is locked"))
+
+        resp = session.post(post_url, data=data, timeout=30, allow_redirects=False)
+        resp.raise_for_status()
+        if resp.status_code == 200:
+            # Rejected credentials re-render the form with validation text.
+            page = BeautifulSoup(resp.text, "html.parser")
+            msgs = [el.get_text(" ", strip=True)
+                    for el in page.select(
+                        ".validation-summary-errors li, [data-valmsg-for]")
+                    if el.get_text(strip=True)]
+            raise AuthError(
+                "EasyEquities login rejected: "
+                + ("; ".join(msgs) or "invalid credentials"))
+        if resp.status_code not in (301, 302, 303, 307):
+            raise Exception(
+                f"EasyEquities login: unexpected HTTP {resp.status_code}")
+
+        # OIDC callback -> optional auto-submit form -> platform.
+        cb = session.get(
+            urllib.parse.urljoin(post_url, resp.headers["Location"]),
+            timeout=30, allow_redirects=True)
+        cb.raise_for_status()
+        cb_form = BeautifulSoup(cb.text, "html.parser").find("form")
+        if cb_form is not None and cb_form.find_all("input"):
+            cb_data = {i["name"]: i.get("value") or ""
+                       for i in cb_form.find_all("input") if i.get("name")}
+            session.post(
+                urllib.parse.urljoin(cb.url, cb_form.get("action") or ""),
+                data=cb_data, timeout=30, allow_redirects=True)
+
+        check = session.get(
+            client._url(constants.PLATFORM_ACCOUNT_OVERVIEW_PATH),
+            timeout=30, allow_redirects=False)
+        if check.status_code in (301, 302, 303, 307):
+            raise AuthError(
+                "EasyEquities login rejected: platform still redirects to sign-in")
 
     def list_accounts(self) -> Optional[List[Dict]]:
         """List the trust accounts (e.g. ZAR, TFSA, USD) on the EasyEquities profile."""

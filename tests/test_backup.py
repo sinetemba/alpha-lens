@@ -75,3 +75,9 @@ def test_unsupported_backend_raises(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError):
         backup.backup_database()
     assert backup.list_backups() == []
+
+
+def test_sqlite_backup_marks_verified(sqlite_db):
+    """The run detail flags verification state; SQLite always verifies."""
+    backup.backup_database()
+    assert backup.last_backup_verified is True

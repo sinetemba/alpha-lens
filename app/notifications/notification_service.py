@@ -113,7 +113,9 @@ class NotificationService:
                 tag=channel or apprise.common.MATCH_ALL_TAG,
             )
         except Exception as e:
-            logger.error(f"Test notification failed: {e}")
+            # Class name only - Apprise exceptions can echo the asset URL,
+            # which carries webhook/bot tokens or the mailto password.
+            logger.error(f"Test notification failed: {e.__class__.__name__}")
             return False, "Sending failed - see logs for details."
         return (True, "Test notification sent.") if ok else (
             False, "The channel rejected the message - check its settings in .env."

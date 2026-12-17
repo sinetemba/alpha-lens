@@ -395,33 +395,10 @@ def _repair_commodity_units():
         db.close()
 
 
-def init_database():
-    """Initialize the database with tables and seed data."""
-    print("Initializing database...")
-    # Serialise the schema migration + one-time repairs under the job lock:
-    # the dashboard, daemon and one-shot scripts can all start at once, and
-    # raced ALTERs/CREATE INDEXes used to fail startup outright (each DDL
-    # statement also tolerates a cross-machine race on shared Postgres).
-    from app.services.process_lock import JOB_LOCK
-    locked = JOB_LOCK.acquire(timeout=30) if JOB_LOCK else False
-    try:
-        create_tables()
-        _migrate_schema()
-        _normalize_bar_timestamps()
-        _cleanup_excluded_holdings()
-        _backfill_stock_names()
-        _backfill_opening_buys()
-        _repair_commodity_units()
-    finally:
-        if locked:
-            JOB_LOCK.release()
-    
-    # Add seed data if needed
-    # For example, add default JSE stocks
+def _seed_default_stocks() -> None:
+    """Insert the built-in JSE stock list on a fresh database."""
     db = SessionLocal()
-    
     try:
-        # Check if stocks already exist
         existing_stocks = db.query(Stock).count()
         if existing_stocks == 0:
             # Add popular JSE stocks
@@ -437,22 +414,57 @@ def init_database():
                 {"symbol": "BID", "name": "Bid Corporation", "sector": "Consumer", "industry": "Food Service"},
                 {"symbol": "RCL", "name": "RCL Foods", "sector": "Consumer", "industry": "Food"},
             ]
-            
+
             for stock_data in default_stocks:
                 stock = Stock(**stock_data)
                 db.add(stock)
-            
+
             db.commit()
             print(f"Added {len(default_stocks)} default JSE stocks to database.")
         else:
             print(f"Database already contains {existing_stocks} stocks.")
-    
+
     except Exception as e:
         db.rollback()
         print(f"Error adding seed data: {e}")
     finally:
         db.close()
-    
+
+
+def init_database(lock_timeout: float = 600):
+    """Initialize the database with tables and seed data."""
+    print("Initializing database...")
+    # Serialise the schema migration + one-time repairs under the job lock:
+    # the dashboard, daemon and one-shot scripts can all start at once, and
+    # raced ALTERs/CREATE INDEXes used to fail startup outright (each DDL
+    # statement also tolerates a cross-machine race on shared Postgres).
+    # Seeding is inside the lock too - two fresh installs racing the
+    # count==0 check would otherwise double-insert or IntegrityError.
+    # The wait must outlast a routine job: the daily historical batch holds
+    # the lock 10+ min, and logon/unlock reliably lands the dashboard and a
+    # --logon one-shot mid-job (120s used to fail both outright).
+    from app.services.process_lock import JOB_LOCK
+    if JOB_LOCK is not None and not JOB_LOCK.acquire(timeout=lock_timeout):
+        # Running repairs unlocked against a live job is worse than not
+        # starting: the dashboard shows this error, and a daemon restart is
+        # Task Scheduler's job.
+        raise RuntimeError(
+            f"Timed out ({lock_timeout:.0f}s) waiting for the AlphaLens job lock - another "
+            "process is mid-job. Retry in a few minutes."
+        )
+    try:
+        create_tables()
+        _migrate_schema()
+        _normalize_bar_timestamps()
+        _cleanup_excluded_holdings()
+        _backfill_stock_names()
+        _backfill_opening_buys()
+        _repair_commodity_units()
+        _seed_default_stocks()
+    finally:
+        if JOB_LOCK is not None:
+            JOB_LOCK.release()
+
     print("Database initialization complete.")
 
 

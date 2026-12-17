@@ -13,6 +13,7 @@ from .updater_run import UpdaterRun
 from .krugerrand import KrugerrandHolding
 from .crypto import CryptoBundle, CryptoHolding
 from .schema_meta import SchemaMeta
+from .penny_scan_snapshot import PennyScanSnapshot
 
 __all__ = [
     "Base",
@@ -34,4 +35,5 @@ __all__ = [
     "CryptoHolding",
     "CryptoBundle",
     "SchemaMeta",
+    "PennyScanSnapshot",
 ]

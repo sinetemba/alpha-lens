@@ -315,7 +315,16 @@ class MoneywebCollector:
             s = self._get_session()
             resp = s.get(self.COMPANY_URL.format(symbol=symbol), timeout=15)
             resp.raise_for_status()
-            return parse_sens_rows(resp.text, default_symbol=symbol)
+            rows = parse_sens_rows(resp.text, default_symbol=symbol)
+            if not rows:
+                # A listed company's page always carries SENS history, so a
+                # 200 page with zero rows means the markup changed - a silent
+                # [] would pass as "no announcements" and end SENS alerts for
+                # it for good while source health stays green.
+                raise ValueError(
+                    f"Moneyweb company page for {symbol}: no SENS rows parsed - layout changed?"
+                )
+            return rows
 
         return self._call_with_retry(f"Moneyweb SENS for {symbol}", _do_fetch)
 
@@ -391,6 +400,65 @@ class MoneywebCollector:
                 "Change": self._parse_percent(row[3]),
             })
         return rows
+
+    GRAPH_URL = "https://cache.moneyweb.co.za/mny-graphs.php"
+
+    def get_price_series(
+        self, symbol: str, instrument_type: str = "share", months: int = 1,
+    ) -> Optional[List[Tuple[date, float]]]:
+        """Daily price/NAV series [(date, ZAR price)] for one JSE instrument
+        from Moneyweb's public graph feed - the same anonymous AJAX call their
+        own charts make (like the movers feed, no login).
+
+        instrument_type: "share" (equity) or "fund" (ETF/unit trust). Share
+        series end at the last trade; fund series end at the last daily NAV
+        (can lag a trading day). None on fetch failure; empty list when the
+        feed simply has no data for that code/type."""
+        def _do_fetch():
+            s = self._get_session()
+            r = s.post(
+                self.GRAPH_URL,
+                data={
+                    "action": "mny_load_graphs",
+                    "instruments[0][code]": symbol,
+                    "instruments[0][title]": symbol,
+                    "instruments[0][type]": instrument_type,
+                    "graphType": instrument_type,
+                    "graphAction": "hist",
+                    "graphPeriod": str(months),
+                },
+                headers={
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Referer": "https://www.moneyweb.co.za/tools-and-data/",
+                    "Origin": "https://www.moneyweb.co.za",
+                    "Accept": "application/json, text/javascript, */*; q=0.01",
+                },
+                timeout=30,
+            )
+            r.raise_for_status()
+            pts = []
+            for p in (r.json() or {}).get(symbol) or []:
+                try:
+                    pts.append((datetime.fromisoformat(p["dt"]).date(), float(p["i"])))
+                except (KeyError, TypeError, ValueError):
+                    continue
+            pts.sort()
+            return pts
+
+        return self._call_with_retry(f"Moneyweb graph {symbol}", _do_fetch)
+
+    def get_latest_price(
+        self, symbol: str, instrument_type: str = "share",
+    ) -> Optional[Tuple[date, float]]:
+        """Latest (date, ZAR price) for a symbol. Tries instrument_type first,
+        then the other - ETFs unit-trust pages serve "fund" series while
+        equities serve "share", and a wrong guess just returns empty."""
+        other = "share" if instrument_type == "fund" else "fund"
+        for gtype in (instrument_type, other):
+            pts = self.get_price_series(symbol, gtype)
+            if pts:
+                return pts[-1]
+        return None
 
     @staticmethod
     def _parse_share_cell(html: str) -> Dict[str, str]:

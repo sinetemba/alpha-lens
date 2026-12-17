@@ -281,6 +281,8 @@ def sync_portfolio_from_easyequities(
     record_source(db, "easyequities", ee_holdings is not None,
                   None if ee_holdings is not None else (getattr(collector, "last_error", None) or "fetch failed"))
     if ee_holdings is None:
+        if getattr(collector, "account_locked", False):
+            _notify_account_locked(db)
         return None, []
 
     aggregated_holdings = {}
@@ -511,6 +513,31 @@ def sync_account_holdings(
         # A concurrent sync wrote the same rows - keep theirs.
         db.rollback()
     return synced, skipped
+
+
+def _notify_account_locked(db: Session) -> None:
+    """One system notification per dedup window when EE locks the account.
+
+    A locked account is an account-side problem (EE emails an unlock /
+    verification link) - the notification has to say what to DO, not just
+    that the sync failed, or it reads like an app bug. Dedup on
+    (type, title, symbol) keeps this to ~one row a day while locked.
+    """
+    try:
+        from app.notifications.notification_service import NotificationService
+        NotificationService(db).create_notification(
+            notification_type="system",
+            title="EasyEquities account locked",
+            message=(
+                "EasyEquities (EasyID) reports the configured account is locked, "
+                "so holdings cannot sync. Check the email on your EasyEquities "
+                "account for an unlock or verification message, or sign in on "
+                "the EasyEquities website to resolve it - sync resumes on its "
+                "own once the account is unlocked."
+            ),
+        )
+    except Exception as e:
+        logger.warning(f"Could not record account-locked notification: {e}")
 
 
 def _notify_silent_accounts(db: Session, portfolio_id: int, accounts: set) -> None:

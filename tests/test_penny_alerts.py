@@ -1,5 +1,5 @@
 """Tests for the near-52-week-low penny stock alerts (services/penny_scan)."""
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -66,10 +66,10 @@ def test_dormant_rows_skipped_unless_held():
 def test_run_passes_held_symbols(db_session, monkeypatch):
     monkeypatch.setattr(penny_scan, "settings", SimpleNamespace(
         penny_low_alert_enabled=True, yfinance_enabled=True, penny_low_alert_pct=10.0))
-    monkeypatch.setattr(penny_scan, "held_jse_symbols", lambda db: {"TRL"})
+    monkeypatch.setattr(penny_scan, "held_jse_symbols", lambda db, holdings=None: {"TRL"})
     monkeypatch.setattr(penny_scan, "scan_penny_stocks", lambda extra: (
         [_row("TRL", price=1.26, low=1.17, zero_volume_days=14),
-         _row("TEX", price=1.0, low=0.95, zero_volume_days=15)], None, None, []))
+         _row("TEX", price=1.0, low=0.95, zero_volume_days=15)], datetime.now(timezone.utc), None, []))
     assert run_near_low_alerts(db_session) == 1
     assert db_session.query(Notification).one().stock_symbol == "TRL"
 
@@ -115,18 +115,53 @@ def test_run_is_a_noop_when_disabled(db_session, monkeypatch):
 
 def test_run_scans_and_alerts(db_session, monkeypatch):
     monkeypatch.setattr(penny_scan, "settings", SimpleNamespace(
-        penny_low_alert_enabled=True, yfinance_enabled=True, penny_low_alert_pct=5.0))
+        penny_low_alert_enabled=True, yfinance_enabled=True,
+        penny_low_alert_pct=5.0, penny_price_limit=5.0))
     scanned = {}
 
     def fake_scan(extra):
         scanned["extra"] = extra
-        return [_row("GPL", price=1.40), _row("HUG", price=2.40, low=0.85)], None, None, []
+        return [_row("GPL", price=1.40), _row("HUG", price=2.40, low=0.85)], \
+            datetime.now(timezone.utc), None, []
     monkeypatch.setattr(penny_scan, "scan_penny_stocks", fake_scan)
 
     assert run_near_low_alerts(db_session) == 1
     note = db_session.query(Notification).one()
     assert note.stock_symbol == "GPL" and "Grand Parade Investments" in note.message
     assert all(s not in penny_scan.JSE_PENNY_CANDIDATES for s in scanned["extra"])
+
+    # The run also persisted the scan as the dashboard's snapshot.
+    from app.models.penny_scan_snapshot import PennyScanSnapshot
+    snap = db_session.query(PennyScanSnapshot).one()
+    results, scanned_at, missing = penny_scan.load_scan_snapshot(db_session)
+    assert {r["symbol"] for r in results} == {"GPL", "HUG"}
+    assert scanned_at is not None and missing == []
+
+
+def test_scan_snapshot_round_trip(db_session):
+    """save -> load returns the same rows, aware scanned_at, missing list."""
+    rows = [_row("GPL", price=1.40), _row("HUG", price=2.40)]
+    now = datetime.now(timezone.utc)
+    penny_scan.save_scan_snapshot(db_session, rows, now, ["BBB"])
+    results, scanned_at, missing = penny_scan.load_scan_snapshot(db_session)
+    assert results == rows and missing == ["BBB"]
+    assert scanned_at.tzinfo is not None
+    # A second save overwrites the single row, not appends.
+    penny_scan.save_scan_snapshot(db_session, rows[:1], now, [])
+    from app.models.penny_scan_snapshot import PennyScanSnapshot
+    assert db_session.query(PennyScanSnapshot).count() == 1
+    results, _, missing = penny_scan.load_scan_snapshot(db_session)
+    assert len(results) == 1 and missing == []
+
+
+def test_load_snapshot_drops_rows_above_the_price_limit(db_session, monkeypatch):
+    """A snapshot taken before PENNY_PRICE_LIMIT was lowered must not
+    resurface rows above the new limit."""
+    rows = [_row("GPL", price=1.40), _row("BIG", price=4.90)]
+    penny_scan.save_scan_snapshot(db_session, rows, datetime.now(timezone.utc), [])
+    monkeypatch.setattr(penny_scan.settings, "penny_price_limit", 4.00)
+    results, _, _ = penny_scan.load_scan_snapshot(db_session)
+    assert [r["symbol"] for r in results] == ["GPL"]
 
 
 def test_run_raises_on_scan_failure(db_session, monkeypatch):

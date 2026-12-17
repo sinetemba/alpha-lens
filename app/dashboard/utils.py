@@ -98,6 +98,10 @@ def match_symbols(db: Session, query: str, remote: Optional[list[dict]]) -> dict
     q = query.strip()
     if not q:
         return {}
+    if q.upper().endswith(".JO"):
+        # ".JO" is Yahoo's JSE exchange suffix, not part of the ticker -
+        # "SOL.JO" typed verbatim must find SOL.
+        q = q[:-3]
     candidates: dict[str, str] = {}
     exact = db.query(Stock).filter(Stock.symbol == q.upper()).first()
     if exact:
@@ -115,6 +119,15 @@ def match_symbols(db: Session, query: str, remote: Optional[list[dict]]) -> dict
     return candidates
 
 
+# A cents figure ("5400" for R54) is ~100x the intended Rand value by
+# nature; 50x is safely above any plausible price level (a 50-bagger
+# target) yet catches typos. The old 20x silently divided legitimate
+# penny-share targets (R20 on a R0.85 stock is only 23x - see also the
+# "~100x is unambiguous" rule in the dividend rescale). Shared by the
+# watchlist and portfolio add/edit forms' cents guards.
+CENTS_CONVERSION_RATIO = 50
+
+
 def render_symbol_search(db: Session, key: str) -> str:
     """Symbol-or-company-name input with a matches picker; returns the chosen ticker."""
     query = st.text_input(
@@ -123,6 +136,9 @@ def render_symbol_search(db: Session, key: str) -> str:
     q = query.strip()
     if not q:
         return ""
+    # ".JO" is Yahoo's JSE exchange suffix, not part of the ticker.
+    if q.upper().endswith(".JO"):
+        q = q[:-3]
     # Every keystroke reruns this function, and each new query is a fresh
     # cache key = a live Yahoo call. Below 3 chars the local prefix/name
     # matches are enough; JSE tickers are 3+ chars anyway.
@@ -189,14 +205,27 @@ def style_gain_loss_row(row: pd.Series, gain_loss=None) -> list[str]:
 from app.utils.formatting import SUB_RAND, format_price  # noqa: E402,F401
 
 
+# Currency code -> display symbol for per-row money formatting.
+_CURRENCY_SYMBOLS = {"ZAR": "R", "USD": "$", "EUR": "€", "GBP": "£"}
+
+
+def currency_symbol(code: Optional[str]) -> str:
+    """Display symbol for an ISO currency code; unknown codes print as-is."""
+    code = (code or "ZAR").upper()
+    return _CURRENCY_SYMBOLS.get(code, code)
+
+
 def format_price_cell(
     value: Optional[float], reference: Optional[float] = None, signed: bool = False,
+    symbol: str = "R",
 ) -> str:
-    """Per-row Rand price text for Styler display (numbers stay sortable).
+    """Per-row money text for Styler display (numbers stay sortable).
 
     2 decimals, unless the row's reference price (its current price; the
     value itself when there is none) is under R1 - then up to 4 decimals
-    with trailing zeros trimmed (R 0.0085, R 0.62, not R 0.6200).
+    with trailing zeros trimmed (R 0.0085, R 0.62, not R 0.6200). `symbol`
+    is the currency mark - the Dividends page passes per-row symbols so a
+    USD dividend isn't displayed as Rand.
     """
     if value is None or pd.isna(value):
         return ""
@@ -204,8 +233,8 @@ def format_price_cell(
     sign = "+" if signed else ""
     if 0 < abs(ref) < SUB_RAND:
         whole, frac = f"{value:{sign},.4f}".split(".")
-        return f"R {whole}.{frac.rstrip('0').ljust(2, '0')}"
-    return f"R {value:{sign},.2f}"
+        return f"{symbol} {whole}.{frac.rstrip('0').ljust(2, '0')}"
+    return f"{symbol} {value:{sign},.2f}"
 
 
 def style_price_columns(
@@ -214,6 +243,7 @@ def style_price_columns(
     reference=None,
     price_cols: Iterable[str] = (),
     signed_cols: Iterable[str] = (),
+    currencies=None,
 ):
     """Format price columns row-by-row on a pandas Styler.
 
@@ -224,6 +254,9 @@ def style_price_columns(
     has hidden the column), or None to judge each value by itself. Leave
     `format` off these columns' NumberColumn config so the Styler text is
     shown; the underlying values stay numeric, so sorting still works.
+
+    `currencies` is an optional Series/column name of per-row ISO currency
+    codes - each row's amount gets its own symbol ($1.23 next to R6.10).
     """
     if isinstance(reference, str):
         refs = df[reference] if reference in df.columns else None
@@ -239,16 +272,29 @@ def style_price_columns(
         )
     else:
         groups = ((df.index, None),)
+    if isinstance(currencies, str):
+        currencies = df[currencies] if currencies in df.columns else None
+    if currencies is not None:
+        codes = currencies.reindex(df.index).fillna("ZAR")
+        symbol_groups = tuple(
+            (df.index[codes == code], currency_symbol(code))
+            for code in codes.unique()
+        )
+    else:
+        symbol_groups = ((df.index, "R"),)
     for cols, signed in ((price_cols, False), (signed_cols, True)):
         for col in cols:
             if col not in df.columns:
                 continue
             for rows, ref in groups:
-                if len(rows):
-                    styler = styler.format(
-                        lambda v, ref=ref, signed=signed: format_price_cell(v, ref, signed),
-                        subset=pd.IndexSlice[rows, [col]],
-                    )
+                for sym_rows, symbol in symbol_groups:
+                    subset = rows.intersection(sym_rows)
+                    if len(subset):
+                        styler = styler.format(
+                            lambda v, ref=ref, signed=signed, symbol=symbol:
+                                format_price_cell(v, ref, signed, symbol),
+                            subset=pd.IndexSlice[subset, [col]],
+                        )
     return styler
 
 
@@ -542,9 +588,16 @@ def render_market_data_refresh_control(
                         new_articles = data_service.collect_news() if include_news else 0
                 finally:
                     process_lock.JOB_LOCK.release()
+                failed = data_service.last_failed_symbols
                 if data_service.quota_message:
                     st.warning(
                         f"{data_service.quota_message} "
+                        f"{format_market_data_age(latest_timestamp)}"
+                    )
+                elif failed and not manual_refresh:
+                    st.warning(
+                        f"Could not refresh {len(failed)} symbol(s): "
+                        f"{', '.join(failed[:5])}{'…' if len(failed) > 5 else ''} "
                         f"{format_market_data_age(latest_timestamp)}"
                     )
                 if manual_refresh:
@@ -555,11 +608,20 @@ def render_market_data_refresh_control(
                     status = f"Updated prices for {updated_prices} symbol{'s' if updated_prices != 1 else ''}."
                     if include_news:
                         status += f" Collected {new_articles} new article{'s' if new_articles != 1 else ''}."
+                    if failed:
+                        status += (
+                            f" Failed: {', '.join(failed[:5])}"
+                            f"{'…' if len(failed) > 5 else ''}."
+                        )
                     if data_service.quota_message:
                         # The quota warning must ride the flash - a same-run
                         # st.warning dies with the st.rerun().
                         status += f" {data_service.quota_message} {format_market_data_age(latest_timestamp)}"
                         st.session_state[f"{key}_flash"] = ("warning", status)
+                    elif failed:
+                        st.session_state[f"{key}_flash"] = (
+                            "error" if updated_prices == 0 else "warning", status
+                        )
                     else:
                         st.session_state[f"{key}_flash"] = ("success", status)
                     st.rerun()
