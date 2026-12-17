@@ -77,6 +77,12 @@ class EasyEquitiesCollector:
         # user must run scripts\ee_manual_login.py, so the UI can say so
         # instead of the generic "check your credentials".
         self.manual_login_required = False
+        # Stored positions, set by the sync before a fetch:
+        # {(account_type, symbol): (quantity, cost basis in Rand)}. Lets
+        # _account_holdings skip the per-holding detail request (one per
+        # position - ~35s for 48 holdings) when nothing about it changed.
+        self.known_positions: Dict[tuple, tuple] = {}
+        self.detail_requests_skipped = 0
 
     def _call_with_retry(self, label: str, fn):
         """Run a callable with exponential-backoff retries.
@@ -191,11 +197,91 @@ class EasyEquitiesCollector:
         if probe.status_code == 200:
             logger.info("EasyEquities: authenticated via harvested session cookies")
             return True
-        # 3xx back to the login page = expired - fall through to the
-        # password flow, and flag it so the error message can name the fix.
+        # The platform session lapses after ~30 min idle, but the EasyID
+        # session behind it lives on - renew silently like a browser does.
+        if self._silent_renew(client):
+            return True
+        # Back to the EasyID login page = the sign-in itself expired; flag it
+        # so the error message can name the fix (re-run the script).
         self.saved_session_expired = True
         logger.info("EasyEquities: harvested session cookies expired")
         return False
+
+    _PLATFORM_ORIGIN = "https://platform.easyequities.io"
+
+    def _silent_renew(self, client) -> bool:
+        """Renew the platform session from the still-valid EasyID session.
+
+        A lapsed platform cookie redirects to identity.openeasy.io's
+        /connect/authorize; while the EasyID session is alive that returns
+        an auto-submit form_post (code, state, session_state...) back to the
+        platform instead of the login form - the browser just POSTs it. Seen
+        2026-12-18: harvested cookies were dead after ~30 min, which would
+        have made every daily sync need a manual sign-in.
+
+        Sends no credentials, and only ever POSTs to the platform origin. A
+        login form means the EasyID session itself expired -> False.
+        Renewed cookies are written back to EE_COOKIES_FILE.
+        """
+        from bs4 import BeautifulSoup
+        from easy_equities_client import constants
+
+        try:
+            response = client.session.get(client._url(constants.PLATFORM_ACCOUNT_OVERVIEW_PATH))
+            if self._is_platform_page(response):
+                self._save_session_cookies(client)
+                return True
+            soup = BeautifulSoup(response.text, "html.parser")
+            form = soup.find("form")
+            if soup.select_one("#loginForm") or form is None:
+                return False
+            action = (form.get("action") or "").strip()
+            if not action.startswith(self._PLATFORM_ORIGIN):
+                return False
+            data = {
+                field.get("name"): field.get("value", "")
+                for field in form.find_all("input") if field.get("name")
+            }
+            if "code" not in data:
+                return False
+            renewed = client.session.post(action, data=data)
+            if not self._is_platform_page(renewed):
+                return False
+        except Exception as e:
+            logger.warning(f"EasyEquities silent session renewal failed: {e.__class__.__name__}")
+            return False
+        logger.info("EasyEquities: platform session renewed from the EasyID session")
+        self._save_session_cookies(client)
+        return True
+
+    @staticmethod
+    def _is_platform_page(response) -> bool:
+        final = (response.url or "").lower()
+        return (
+            response.status_code == 200
+            and final.startswith("https://platform.easyequities.io")
+            and "login" not in final
+            and "/connect/" not in final
+        )
+
+    @staticmethod
+    def _save_session_cookies(client) -> None:
+        """Write the session's EasyEquities/EasyID cookies back to the file.
+
+        Keeps the freshest values (renewals rotate them) - best effort.
+        """
+        try:
+            cookies = [
+                {"name": c.name, "value": c.value, "domain": c.domain, "path": c.path or "/"}
+                for c in client.session.cookies
+                if "easyequities.io" in (c.domain or "") or "openeasy.io" in (c.domain or "")
+            ]
+            if cookies:
+                tmp = EE_COOKIES_FILE.with_suffix(".tmp")
+                tmp.write_text(json.dumps(cookies, indent=2))
+                tmp.replace(EE_COOKIES_FILE)
+        except Exception as e:
+            logger.warning(f"Could not save renewed EasyEquities cookies: {e.__class__.__name__}")
 
     def _login(self, client) -> bool:
         """Authenticate the client. Returns True on success.
@@ -339,6 +425,12 @@ class EasyEquitiesCollector:
         response.raise_for_status()
         final = (response.url or "").lower()
         if "openeasy.io" in final or "/account/login" in final:
+            # Lapsed mid-sync (~30 min idle timeout): renew once and retry.
+            if self._silent_renew(client):
+                response = client.session.get(client._url(path))
+                response.raise_for_status()
+                final = (response.url or "").lower()
+        if "openeasy.io" in final or "/account/login" in final:
             self.saved_session_expired = True
             self._client_authenticated = False
             raise AuthError("EasyEquities session expired - re-run scripts/ee_manual_login.py")
@@ -364,8 +456,62 @@ class EasyEquitiesCollector:
             )
         return accounts
 
-    def _account_holdings(self, client, account_id: str) -> list:
-        """Library-shaped holding dicts (string amounts + `shares`) for one account."""
+    # value / price must imply the stored count within 1% plus the 2-decimal
+    # price rounding (half a cent: R0.02 can be R0.015..R0.025, i.e. 25%).
+    # Still far below a consolidation/split (10x+, ORN 20x), which keeps the
+    # cost basis and is exactly what this check exists to catch.
+    _REUSE_SHARES_TOLERANCE = 0.01
+    _PRICE_ROUNDING = 0.005
+    _REUSE_MAX_TOLERANCE = 0.5
+
+    @staticmethod
+    def _amount(value) -> Optional[float]:
+        from easy_equities_client.accounts.parsers import get_amount_and_currency_from_string
+        try:
+            return float(get_amount_and_currency_from_string(value or "")[2])
+        except Exception:
+            return None
+
+    def _reusable_shares(self, account_name: Optional[str], holding: dict) -> Optional[float]:
+        """The stored share count when this position provably hasn't changed.
+
+        Unchanged = EE's purchase value equals the stored cost basis to the
+        cent (any buy or sell changes it) AND value / price implies the stored
+        count within 1% (catches splits/bonus issues, which keep the cost).
+        Anything else - unknown position, zero price, USD account (stored
+        cost is in Rand) - returns None and the detail page is fetched.
+        """
+        if not account_name or not self.known_positions:
+            return None
+        from app.services.easyequities_sync import _normalize_account_type
+
+        symbol = (holding.get("contract_code") or "").split(".")[-1]
+        known = self.known_positions.get((_normalize_account_type(account_name), symbol))
+        if not known:
+            return None
+        quantity, cost = known
+        purchase = self._amount(holding.get("purchase_value"))
+        value = self._amount(holding.get("current_value"))
+        price = self._amount(holding.get("current_price"))
+        if not quantity or quantity <= 0 or cost is None or purchase is None:
+            return None
+        if abs(purchase - cost) > 0.015:
+            return None
+        if price is None or value is None or price <= 0:
+            return None  # suspended / unpriced - read the real count
+        tolerance = self._REUSE_SHARES_TOLERANCE + self._PRICE_ROUNDING / price
+        if tolerance > self._REUSE_MAX_TOLERANCE:
+            return None  # sub-1c-ish price: value / price says nothing
+        if abs(value / price - quantity) / quantity > tolerance:
+            return None
+        return quantity
+
+    def _account_holdings(self, client, account_id: str, account_name: Optional[str] = None) -> list:
+        """Library-shaped holding dicts (string amounts + `shares`) for one account.
+
+        `account_name` enables reusing stored share counts (known_positions)
+        for unchanged positions instead of one detail request each.
+        """
         from easy_equities_client import constants
         from app.collectors.easyequities_pages import parse_holding_shares, parse_holdings
 
@@ -376,6 +522,11 @@ class EasyEquitiesCollector:
             # Old layout - the library still knows it (incl. share counts).
             return client.accounts.holdings(account_id, include_shares=True)
         for holding in holdings:
+            reused = self._reusable_shares(account_name, holding)
+            if reused is not None:
+                holding["shares"] = repr(float(reused))
+                self.detail_requests_skipped += 1
+                continue
             shares = None
             if holding.get("view_url"):
                 shares = parse_holding_shares(self._fetch_page(client, holding["view_url"]))
@@ -427,14 +578,21 @@ class EasyEquitiesCollector:
 
         def _do_get_all():
             parsed_holdings = []
+            self.detail_requests_skipped = 0
+            from app.models.portfolio import EXCLUDED_ACCOUNT_TYPES
             for account in self._accounts(client):
                 account_name = account.name or ""
-                holdings = self._account_holdings(client, account.id)
+                if account_name.strip().replace("EasyEquities ", "") in EXCLUDED_ACCOUNT_TYPES:
+                    continue  # never synced (Demo ZAR) - don't pay its requests
+                holdings = self._account_holdings(client, account.id, account_name)
                 for holding in holdings:
                     parsed = self._parse_holding(holding)
                     parsed["account_name"] = account_name
                     parsed_holdings.append(parsed)
-            logger.info(f"EasyEquities returned {len(parsed_holdings)} holding(s) across all accounts")
+            logger.info(
+                f"EasyEquities returned {len(parsed_holdings)} holding(s) across all accounts "
+                f"({self.detail_requests_skipped} unchanged - share count reused)"
+            )
             return parsed_holdings
 
         return self._call_with_retry("EasyEquities get all holdings", _do_get_all)

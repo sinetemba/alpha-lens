@@ -174,6 +174,53 @@ def update_holding_values(
         db.commit()
 
 
+# EE's price for a thinly traded share can lag the market by days: RNG showed
+# R2.84 on EasyEquities while it had traded at R2.11 (2,400 shares, Moneyweb
+# agreeing) - a 35% overstatement on the Portfolio page right after a sync.
+STALE_EE_DIVERGENCE = 0.10
+# The stored bar must be a recent session to beat EE's price.
+STALE_EE_MAX_SESSIONS = 1
+
+
+def stale_ee_priced(
+    db: Session,
+    holdings: list,
+    price_lookup: Callable = get_latest_and_previous_prices,
+    today=None,
+) -> list[tuple]:
+    """JSE holdings whose synced EasyEquities price a fresh real trade contradicts.
+
+    Returns [(holding, ee_price, stored_close)] where the latest stored bar
+    is from the last session or today, had volume (an actual trade - a flat
+    zero-volume bar is just a carried-forward quote), and differs from the
+    holding's current price by more than STALE_EE_DIVERGENCE. Callers
+    reprice those from the stored close. Read-only.
+    """
+    from app.utils.market_days import trading_sessions_between
+
+    candidates = [
+        h for h in holdings
+        if is_jse_tracked_account(h.account_type) and h.current_price and h.current_price > 0
+    ]
+    if not candidates:
+        return []
+    today = today or _today()
+    latest = {
+        symbol: snapshots[0]
+        for symbol, snapshots in price_lookup(db, [h.symbol for h in candidates]).items()
+    }
+    stale = []
+    for holding in candidates:
+        bar = latest.get(holding.symbol)
+        if bar is None or not bar.close_price or bar.close_price <= 0 or not bar.volume:
+            continue
+        if trading_sessions_between(bar.timestamp.date(), today) > STALE_EE_MAX_SESSIONS:
+            continue
+        if abs(holding.current_price - bar.close_price) / bar.close_price > STALE_EE_DIVERGENCE:
+            stale.append((holding, holding.current_price, bar.close_price))
+    return stale
+
+
 def update_portfolio_totals(db: Session, portfolio: Portfolio, holdings: list) -> None:
     """Recompute portfolio-level summary metrics and record today's snapshot."""
     total_value = sum(h.current_value or 0.0 for h in holdings)

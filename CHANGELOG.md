@@ -4,6 +4,31 @@ Notable user-facing and architectural changes. Dates are Africa/Johannesburg.
 
 ## 2026-12-18
 
+### EasyEquities: no more half-hourly sign-ins, much faster sync
+
+- **The saved EasyEquities session renews itself.** The session saved by
+  `ee_manual_login.py` stopped working after about 30 minutes, so almost
+  every sync would have asked you to sign in again. The app now renews it
+  from your still-valid EasyID sign-in the same way a browser does (no
+  password is sent) and keeps the refreshed cookies. You only need the
+  script again when EasyID itself signs you out.
+- **Syncs take ~9s instead of ~35s.** Positions that haven't changed reuse
+  the stored share count instead of one request per holding; a buy, sell,
+  split or consolidation still triggers a fresh read. The Demo account is
+  no longer fetched.
+- **The Portfolio page no longer stalls on open**: it auto-syncs only when
+  the last sync is more than 4 hours old (was 1 hour). Refresh still syncs
+  on demand.
+
+### Accuracy
+
+- **Stale EasyEquities prices are replaced by real trades**: when a share
+  traded in the last session at a price more than 10% away from
+  EasyEquities' (RNG: R2.11 traded vs R2.84 on EasyEquities), the
+  Portfolio page values it at the traded price and says so.
+- **Net worth chart no longer dips**: days where crypto or bullion weren't
+  measured now use the last measured value instead of R0.
+
 ### Correctness / reliability (review round three)
 
 - **Splits no longer double-apply on EasyEquities accounts**: the weekly

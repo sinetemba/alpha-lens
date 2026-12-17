@@ -286,6 +286,17 @@ def sync_portfolio_from_easyequities(
     upstream fetch failed (raw is then whatever came back, possibly []).
     """
     from app.services.source_health import record_source
+    # Unchanged positions reuse the stored share count instead of one EE
+    # detail request each (collector._reusable_shares) - the sync used to
+    # take ~35s, blocking the Portfolio page behind a spinner.
+    try:
+        collector.known_positions = {
+            (h.account_type, h.symbol): (h.quantity, (h.quantity or 0.0) * (h.purchase_price or 0.0))
+            for h in db.query(PortfolioHolding).filter(PortfolioHolding.portfolio_id == portfolio_id)
+        }
+    except Exception as e:  # an optimisation only - never block the sync
+        db.rollback()
+        logger.warning(f"Could not load stored positions for the EE sync: {e}")
     ee_holdings = collector.get_all_holdings()
     # [] counts as a failure: the reconcile guard already refuses to delete
     # on an empty fetch, and a scraper regression returning nothing must not

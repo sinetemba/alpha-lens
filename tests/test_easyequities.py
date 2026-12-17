@@ -168,7 +168,7 @@ def test_get_all_holdings_aggregates_accounts(monkeypatch):
     # Accounts/holdings come from the collector's own parsers of the
     # redesigned pages (the library's scrapers broke on 2026-12-18).
     monkeypatch.setattr(collector, "_accounts", lambda c: [account])
-    monkeypatch.setattr(collector, "_account_holdings", lambda c, acct_id: [raw_holding])
+    monkeypatch.setattr(collector, "_account_holdings", lambda c, acct_id, account_name=None: [raw_holding])
 
     result = collector.get_all_holdings()
     assert len(result) == 1

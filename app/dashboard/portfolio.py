@@ -20,8 +20,8 @@ from app.models.stock import Stock, StockPrice
 from app.models.watchlist import WatchlistItem
 from app.dashboard.utils import (
     CENTS_CONVERSION_RATIO,
+    format_price,
     format_stock_label,
-    is_market_data_stale,
     PriceSnapshot,
     style_price_columns,
     render_csv_download,
@@ -33,7 +33,9 @@ from app.dashboard.utils import (
 from app.collectors.easyequities import EasyEquitiesCollector
 from app.collectors.moneyweb import MoneywebCollector
 from app.services.holding_sens import holding_statuses, pending_actions
-from app.services.portfolio_valuation import _today, update_holding_values, update_portfolio_totals
+from app.services.portfolio_valuation import (
+    _today, stale_ee_priced, update_holding_values, update_portfolio_totals,
+)
 from app.services.price_queries import get_latest_and_previous_prices
 from app.utils.market_days import trading_sessions_between
 # The sync itself is Streamlit-free in services.easyequities_sync so the
@@ -118,7 +120,7 @@ def show_portfolio(db: Session):
     should_sync = collector.enabled and (
         refresh_requested  # a manual refresh always tries, cooldown or not
         or (not in_cooldown
-            and (not holdings or is_market_data_stale(portfolio.last_easyequities_sync)))
+            and (not holdings or _ee_sync_due(portfolio.last_easyequities_sync)))
     )
 
     synced_holdings = None
@@ -164,6 +166,18 @@ def show_portfolio(db: Session):
         # set otherwise, so fill those gaps from local price data without
         # touching holdings EasyEquities already priced.
         _update_holding_values(db, [h for h in holdings if h.current_price is None])
+        # EE's price for a thin share can lag real trades by days (RNG: EE
+        # R2.84 vs a 2,400-share trade at R2.11) - a fresh traded close wins.
+        repriced = stale_ee_priced(db, holdings, price_lookup=_get_group_latest_and_previous_prices)
+        if repriced:
+            _update_holding_values(db, [h for h, _ee, _close in repriced])
+            st.caption(
+                "Priced from the latest JSE trade instead of EasyEquities' (which looked "
+                "stale): " + ", ".join(
+                    f"{h.symbol} {format_price(close)} (EE {format_price(ee)})"
+                    for h, ee, close in repriced
+                )
+            )
     _update_portfolio_totals(db, portfolio, holdings)
     render_last_fetch_caption(db, [h.symbol for h in holdings])
 
@@ -580,6 +594,25 @@ def _sens_link(ann, with_facts: bool = False) -> str:
     return f"[{headline}]({ann.source_url}){when}{facts}"
 
 
+def _net_worth_series(rows: list) -> list[float]:
+    """JSE + crypto + bullion per snapshot, carrying forward unmeasured parts.
+
+    NULL crypto/bullion means "not measured that day" (a Portfolio-page
+    revaluation writes the JSE value only); summing it as 0 drew a false
+    dip of the whole crypto value (R2,187 on 2026-12-18). The last measured
+    value is used instead - before the first measurement it is 0, i.e. the
+    line starts as JSE only, as before.
+    """
+    series, crypto, bullion = [], 0.0, 0.0
+    for r in rows:
+        if r.crypto_value is not None:
+            crypto = r.crypto_value
+        if r.bullion_value is not None:
+            bullion = r.bullion_value
+        series.append((r.total_value or 0.0) + crypto + bullion)
+    return series
+
+
 def _render_value_history(db: Session, portfolio_id: int) -> None:
     """Total value vs cost basis over time, from the daily snapshots."""
     # Bound the chart to ~3 years - one row per day accumulates forever.
@@ -603,7 +636,7 @@ def _render_value_history(db: Session, portfolio_id: int) -> None:
             # days before they were tracked show JSE only.
             fig.add_trace(go.Scatter(
                 x=dates,
-                y=[r.total_value + (r.crypto_value or 0) + (r.bullion_value or 0) for r in rows],
+                y=_net_worth_series(rows),
                 name="Net worth (JSE + crypto + bullion)", mode="lines+markers",
             ))
         fig.add_trace(go.Scatter(x=dates, y=[r.total_value for r in rows], name="JSE value", mode="lines+markers"))
@@ -1368,6 +1401,20 @@ def _cached_dividend_income(db: Session, holdings: list) -> dict:
     ran on every widget interaction via _update_holding_values."""
     from app.services.portfolio_valuation import dividend_income_by_holding
     return dividend_income_by_holding(db, holdings)
+
+
+# Opening the page syncs EasyEquities only when the last sync is this old
+# (was CACHE_TTL_SECONDS = 1h): a sync blocks the page behind a spinner, and
+# the updater revalues holdings from stored closes 3x a day in between. The
+# Refresh button always syncs.
+EE_PAGE_AUTO_SYNC_AGE = timedelta(hours=4)
+
+
+def _ee_sync_due(last_sync: Optional[datetime]) -> bool:
+    if last_sync is None:
+        return True
+    last = last_sync if last_sync.tzinfo else last_sync.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - last > EE_PAGE_AUTO_SYNC_AGE
 
 
 def _update_holding_values(db: Session, holdings: list) -> None:
