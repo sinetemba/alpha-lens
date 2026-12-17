@@ -47,6 +47,7 @@ data/backups/
 # EasyEquities live session (harvested cookies ARE a logged-in session -
 # same exposure as credentials) and the Playwright profile that produced it
 data/ee_cookies.json
+data/ee_session_meta.json
 data/ee_browser_profile/
 
 # Runtime state

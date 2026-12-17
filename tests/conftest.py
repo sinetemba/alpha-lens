@@ -26,6 +26,14 @@ def isolated_job_lock(tmp_path, monkeypatch):
     return lock
 
 
+@pytest.fixture(autouse=True)
+def _isolated_ee_session_meta(tmp_path, monkeypatch):
+    """Keep tests off the live data/ee_session_meta.json (sign-in lifetime
+    record) - any test reaching the collector's session code writes it."""
+    from app.collectors import ee_session
+    monkeypatch.setattr(ee_session, "SESSION_META_FILE", tmp_path / "ee_session_meta.json")
+
+
 @pytest.fixture(scope="session")
 def _throwaway_global_db(tmp_path_factory):
     """A per-run SQLite database standing in for the app's DATABASE_URL."""

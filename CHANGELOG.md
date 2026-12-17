@@ -4,6 +4,23 @@ Notable user-facing and architectural changes. Dates are Africa/Johannesburg.
 
 ## 2026-12-18
 
+### EasyEquities: safer sync, sign-in lifetime shown
+
+- **A misread EasyEquities column can't corrupt holdings.** The holdings
+  table is now read by column name, so a reordered page still parses
+  correctly and a renamed column stops the sync with an error. Every
+  holding is also checked: value must equal shares x price (EasyEquities
+  computes it exactly that way), otherwise the account isn't synced.
+- **Settings shows the EasyEquities sign-in**: when you signed in, when
+  the session last worked and was renewed, and how long past sign-ins
+  lasted before EasyEquities signed you out. The "sign-in required"
+  notification quotes those lifetimes too.
+
+### SENS
+
+- **183 old SENS announcements stored without a date were repaired** from
+  their own Moneyweb pages (`scripts/fix_undated_sens.py`), all resolved.
+
 ### EasyEquities: no more half-hourly sign-ins, much faster sync
 
 - **The saved EasyEquities session renews itself.** The session saved by

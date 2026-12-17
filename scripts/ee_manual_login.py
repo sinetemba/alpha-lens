@@ -39,6 +39,17 @@ _UA = (
 )
 
 
+def _record_signed_in() -> None:
+    """Start the sign-in lifetime clock (app/collectors/ee_session.py) -
+    Settings shows how long each sign-in lasted. Best effort."""
+    try:
+        sys.path.insert(0, str(ROOT))
+        from app.collectors.ee_session import record_signed_in
+        record_signed_in()
+    except Exception as e:
+        print(f"(could not record the sign-in time: {e.__class__.__name__})")
+
+
 def _on_platform(url: str) -> bool:
     """A signed-in platform page: on platform.easyequities.io and off any
     login/OIDC path (logged-out visits bounce to identity.openeasy.io)."""
@@ -135,6 +146,7 @@ def main() -> int:
                         or "openeasy.io" in c.get("domain", "")
                     ]
                     COOKIES_FILE.write_text(json.dumps(cookies, indent=2))
+                    _record_signed_in()
                     print(
                         f"\nSigned in. Saved {len(cookies)} session cookies "
                         f"to {COOKIES_FILE}\n"

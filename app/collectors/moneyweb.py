@@ -37,6 +37,33 @@ def _headline_from_slug(url: Optional[str]) -> Optional[str]:
     return text[:1].upper() + text[1:] if text else None
 
 
+def parse_announcement_meta(html: str) -> Optional[Dict[str, Any]]:
+    """Publish time, company name and headline of one SENS announcement page.
+
+    From `<meta property="article:published_time">` and og:title
+    ("NAME – headline - Sens"). Used to repair rows stored undated by an
+    early parser (2026-11-21/22). None when the page has no publish time.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    published_tag = soup.find("meta", attrs={"property": "article:published_time"})
+    try:
+        published = datetime.fromisoformat(published_tag["content"]) if published_tag else None
+    except (KeyError, ValueError):
+        published = None
+    if published is None:
+        return None
+    title_tag = soup.find("meta", attrs={"property": "og:title"})
+    title = (title_tag.get("content") or "").strip() if title_tag else ""
+    if title.endswith(" - Sens"):
+        title = title[: -len(" - Sens")].strip()
+    name, headline = None, title
+    for sep in (" – ", " - "):
+        if sep in title:
+            name, headline = (part.strip() for part in title.split(sep, 1))
+            break
+    return {"published_at": published, "name": name, "headline": headline or None}
+
+
 def parse_sens_rows(html: str, default_symbol: Optional[str] = None) -> List[Dict[str, Any]]:
     """Parse Moneyweb `div.sens-row` announcements (SENS page and company pages).
 
@@ -303,6 +330,17 @@ class MoneywebCollector:
             return sens_body_text(resp.text)
 
         return self._call_with_retry("Moneyweb SENS announcement", _do_fetch)
+
+    def get_announcement_meta(self, url: str) -> Optional[Dict[str, Any]]:
+        """parse_announcement_meta() of one public SENS page. None on failure
+        or when the page has no publish time."""
+        def _do_fetch():
+            s = self._get_session()
+            resp = s.get(url, timeout=20)
+            resp.raise_for_status()
+            return parse_announcement_meta(resp.text)
+
+        return self._call_with_retry("Moneyweb SENS announcement meta", _do_fetch)
 
     COMPANY_URL = "https://www.moneyweb.co.za/tools-and-data/click-a-company/{symbol}/"
 

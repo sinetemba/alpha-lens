@@ -586,7 +586,9 @@ def _notify_manual_login_required(db: Session) -> None:
     (type, title, symbol) keeps this to ~one row a day.
     """
     try:
+        from app.collectors.ee_session import lifetime_summary
         from app.notifications.notification_service import NotificationService
+        lasted = lifetime_summary()
         NotificationService(db).create_notification(
             notification_type="system",
             title="EasyEquities sign-in required",
@@ -596,6 +598,7 @@ def _notify_manual_login_required(db: Session) -> None:
                 "in once manually: run `python scripts\\ee_manual_login.py` - "
                 "a browser opens for your passkey/2FA - then the next sync "
                 "reuses that session. Re-run the script when it expires."
+                + (f" Recent sign-ins lasted: {lasted}." if lasted else "")
             ),
         )
         # create_notification only flushes - persist it (and the pending

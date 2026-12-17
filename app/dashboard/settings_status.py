@@ -45,6 +45,8 @@ def show_settings(db: Session):
     st.markdown("---")
     _render_source_health(db)
     st.markdown("---")
+    _render_ee_session()
+    st.markdown("---")
     _render_data_sources()
 
 
@@ -79,7 +81,48 @@ def _render_source_health(db: Session):
     st.caption(
         "One heartbeat per fetch (updater runs and dashboard refreshes), kept 30 days. Times "
         "are SAST. A source that simply wasn't fetched is not a failure - Metals.dev, for "
-        "example, is only fetched when the Commodities page is open."
+        "example, is fetched once a day by the 18:00 job and when the Commodities page refreshes."
+    )
+
+
+def _render_ee_session():
+    """How long the EasyEquities sign-in has lasted (app/collectors/ee_session)."""
+    from datetime import datetime, timezone
+    from app.collectors import ee_session
+
+    st.subheader("🔑 EasyEquities sign-in")
+    if not settings.easyequities_username:
+        st.caption("EasyEquities sync isn't configured.")
+        return
+    meta = ee_session.read_session_meta()
+    signed_in = ee_session._parse(meta.get("signed_in_at"))
+    if signed_in is None:
+        st.info(
+            "No sign-in recorded yet. Run `python scripts\\ee_manual_login.py`, sign in in the "
+            "window it opens and keep it open until it prints \"Signed in\"."
+        )
+        return
+    fmt = lambda ts: _to_display_tz(ts).strftime("%Y-%m-%d %H:%M") if ts else "-"  # noqa: E731
+    last_ok = ee_session._parse(meta.get("last_ok_at"))
+    renewed = ee_session._parse(meta.get("last_renewed_at"))
+    expired = ee_session._parse(meta.get("expired_at"))
+    age = ee_session.format_duration(datetime.now(timezone.utc) - signed_in)
+    if expired:
+        st.error(
+            f"Signed out by EasyEquities (noticed {fmt(expired)}) - holdings can't sync. "
+            "Run `python scripts\\ee_manual_login.py` to sign in again."
+        )
+    else:
+        st.success(f"Signed in {fmt(signed_in)} ({age} ago) - the session is renewed automatically.")
+    cols = st.columns(3)
+    cols[0].metric("Last worked", fmt(last_ok))
+    cols[1].metric("Last renewed", fmt(renewed))
+    cols[2].metric("Past sign-ins lasted", ee_session.lifetime_summary(meta) or "-")
+    st.caption(
+        "The platform session lapses after ~30 min idle and is renewed from your EasyID sign-in "
+        "without a password. Only when EasyID itself signs you out do you need the script "
+        "again; each sign-in's lifetime (up to its last successful use) is recorded here. "
+        "Times are SAST."
     )
 
 

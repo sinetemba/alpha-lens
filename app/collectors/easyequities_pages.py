@@ -53,17 +53,65 @@ def parse_accounts(page: str) -> List[Account]:
     return accounts
 
 
+# Holdings-table columns we read, by header text. Positions alone would let
+# a reordered/renamed column (say, purchase and current value swapped)
+# silently store wrong amounts - the 2026-12-18 redesign was only caught
+# because it broke everything at once.
+_HOLDING_COLUMNS = {
+    "purchase_value": "purchase value",
+    "current_value": "current value",
+    "current_price": "current price",
+}
+
+
+class HoldingsLayoutError(ValueError):
+    """The holdings table no longer has the columns we read."""
+
+
+def _column_indexes(soup) -> Optional[dict]:
+    """{field: cell index} from the table header, or None without a header.
+
+    Raises HoldingsLayoutError when a header exists but lacks a column.
+    """
+    thead = soup.find("thead")
+    if thead is None:
+        return None
+    headers = [_text(th).lower() for th in thead.find_all(["th", "td"])]
+    indexes = {}
+    for field, label in _HOLDING_COLUMNS.items():
+        matches = [i for i, h in enumerate(headers) if h == label]
+        if len(matches) != 1:
+            raise HoldingsLayoutError(
+                f"EasyEquities holdings table: expected one '{label}' column, "
+                f"got headers {headers} - layout changed?"
+            )
+        indexes[field] = matches[0]
+    return indexes
+
+
 def parse_holdings(page: str) -> List[dict]:
     """Holdings rows from the redesigned GetHoldingsView page.
 
     Returns library-shaped `Holding` dicts with string amounts; `shares` is
-    filled in later from the detail page (`view_url`).
+    filled in later from the detail page (`view_url`). Amount cells are
+    located by the table's header text when there is one (the live page
+    always has it); otherwise by position among `td.ep-ao-hold__value`.
     """
     soup = BeautifulSoup(page, "html.parser")
+    indexes = _column_indexes(soup)
     holdings = []
     for row in soup.select("tr.ep-ao-hold__row"):
         title = _text(row.select_one(".ep-ao-hold__title"))
-        values = [_text(cell) for cell in row.select("td.ep-ao-hold__value")]
+        if indexes is not None:
+            cells = row.find_all(["th", "td"], recursive=False)
+            if max(indexes.values()) >= len(cells):
+                raise HoldingsLayoutError(
+                    f"EasyEquities holdings row for '{title}' has {len(cells)} cells, "
+                    "fewer than the header - layout changed?"
+                )
+            values = [_text(cells[indexes[f]]) for f in ("purchase_value", "current_value", "current_price")]
+        else:
+            values = [_text(cell) for cell in row.select("td.ep-ao-hold__value")]
         if not title or len(values) < 3:
             continue
         contract = ""

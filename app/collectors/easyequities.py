@@ -194,8 +194,10 @@ class EasyEquitiesCollector:
         except Exception as e:
             logger.warning(f"Could not use {EE_COOKIES_FILE}: {e}")
             return False
+        from app.collectors import ee_session
         if probe.status_code == 200:
             logger.info("EasyEquities: authenticated via harvested session cookies")
+            ee_session.record_ok(renewed=False)
             return True
         # The platform session lapses after ~30 min idle, but the EasyID
         # session behind it lives on - renew silently like a browser does.
@@ -205,6 +207,7 @@ class EasyEquitiesCollector:
         # so the error message can name the fix (re-run the script).
         self.saved_session_expired = True
         logger.info("EasyEquities: harvested session cookies expired")
+        ee_session.record_expired()
         return False
 
     _PLATFORM_ORIGIN = "https://platform.easyequities.io"
@@ -252,6 +255,8 @@ class EasyEquitiesCollector:
             return False
         logger.info("EasyEquities: platform session renewed from the EasyID session")
         self._save_session_cookies(client)
+        from app.collectors import ee_session
+        ee_session.record_ok(renewed=True)
         return True
 
     @staticmethod
@@ -433,6 +438,8 @@ class EasyEquitiesCollector:
         if "openeasy.io" in final or "/account/login" in final:
             self.saved_session_expired = True
             self._client_authenticated = False
+            from app.collectors import ee_session
+            ee_session.record_expired()
             raise AuthError("EasyEquities session expired - re-run scripts/ee_manual_login.py")
         return response.text
 
@@ -537,7 +544,48 @@ class EasyEquitiesCollector:
                     f"EasyEquities share count missing for {holding.get('contract_code') or holding.get('name')}"
                 )
             holding["shares"] = shares
+        for holding in holdings:
+            self._check_holding_consistent(holding)
         return holdings
+
+    # current value must equal shares x price within this (plus the price's
+    # 2-decimal rounding) - EE computes it exactly that way (largest gap over
+    # 43 live holdings on 2026-12-18: 0.0034%), so a bigger gap means a
+    # column was misread. A swap is only invisible when purchase and current
+    # value are within ~1% of each other - and then it's harmless.
+    _CONSISTENCY_TOLERANCE = 0.01
+
+    def _check_holding_consistent(self, holding: dict) -> None:
+        """Raise when value != shares x price - a misread column, not data.
+
+        Catches a partial redesign that swaps/relabels amounts (e.g. purchase
+        value read as current value) before the sync stores it. Skipped when
+        the price is too coarse to say anything (sub-cent rounding).
+        """
+        label = holding.get("contract_code") or holding.get("name")
+        try:
+            shares = float(str(holding.get("shares") or "0").replace(",", ""))
+        except ValueError:
+            raise RuntimeError(f"EasyEquities share count unreadable for {label}")
+        value = self._amount(holding.get("current_value"))
+        price = self._amount(holding.get("current_price"))
+        if value is None or price is None:
+            raise RuntimeError(f"EasyEquities amounts unreadable for {label} - layout changed?")
+        if price <= 0:
+            if value > 0.01:
+                raise RuntimeError(
+                    f"EasyEquities {label}: value {value} with a zero price - layout changed?"
+                )
+            return  # suspended / unpriced: R0 at R0
+        tolerance = self._CONSISTENCY_TOLERANCE + self._PRICE_ROUNDING / price
+        if tolerance > self._REUSE_MAX_TOLERANCE:
+            return
+        expected = shares * price
+        if abs(value - expected) > tolerance * max(expected, value):
+            raise RuntimeError(
+                f"EasyEquities {label}: current value {value:.2f} != shares {shares:g} x "
+                f"price {price:g} ({expected:.2f}) - a column was misread? Not syncing."
+            )
 
     def list_accounts(self) -> Optional[List[Dict]]:
         """List the trust accounts (e.g. ZAR, TFSA, USD) on the EasyEquities profile."""
