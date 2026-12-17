@@ -579,3 +579,79 @@ def test_td_history_budget_pushes_rest_to_yahoo(db_session):
     svc.twelve_data.get_historical_data.assert_not_called()
     assert failed == []
     assert svc.yfinance.get_history_batch.called
+
+
+# ------------------------------------------------ split/consolidation tail
+
+def test_bulk_save_consolidation_tail_corroborated_is_accepted(db_session):
+    """ORN 2026-12: a 1:20 consolidation puts EVERY bar after the ex-date on
+    a new ~18x scale. Several consistent bars through to the newest one,
+    corroborated by the other source, are a corporate action - accepted and
+    the symbol queued for a history rebuild (it used to be rejected every
+    run for two weeks)."""
+    _add_bar(db_session, "ORN", datetime(2026, 12, 4), 0.22)
+    svc = _service(db_session)
+    svc._close_corroborated = MagicMock(return_value=True)
+    records = [
+        {"timestamp": datetime(2026, 12, 9), "close": 3.63},
+        {"timestamp": datetime(2026, 12, 10), "close": 3.70},
+        {"timestamp": datetime(2026, 12, 11), "close": 3.95},
+    ]
+    assert svc._bulk_save_stock_prices("ORN", records) == 3
+    svc._close_corroborated.assert_called_once()
+    assert svc.pending_rebase == {"ORN"}
+    titles = [n.title for n in db_session.query(Notification).all()]
+    assert "Large price move accepted: ORN" in titles
+
+
+def test_bulk_save_consolidation_tail_uncorroborated_is_dropped(db_session):
+    _add_bar(db_session, "ORN", datetime(2026, 12, 4), 0.22)
+    svc = _service(db_session)
+    svc._close_corroborated = MagicMock(return_value=False)
+    records = [
+        {"timestamp": datetime(2026, 12, 9), "close": 3.63},
+        {"timestamp": datetime(2026, 12, 10), "close": 3.95},
+    ]
+    assert svc._bulk_save_stock_prices("ORN", records) == 0
+    assert svc.pending_rebase == set()
+
+
+def test_bulk_save_scattered_tail_is_not_a_consolidation(db_session):
+    """Rejected tail bars that disagree with each other (>3x apart) are feed
+    junk, not one new scale - never sent for corroboration."""
+    _add_bar(db_session, "NPN", datetime(2024, 1, 15), 100.0)
+    svc = _service(db_session)
+    svc._close_corroborated = MagicMock(return_value=True)
+    records = [
+        {"timestamp": datetime(2024, 1, 16), "close": 10.0},
+        {"timestamp": datetime(2024, 1, 17), "close": 1000.0},
+    ]
+    assert svc._bulk_save_stock_prices("NPN", records) == 0
+    svc._close_corroborated.assert_not_called()
+
+
+def test_rebuild_pending_normalizes_and_applies_splits(db_session, monkeypatch):
+    svc = _service(db_session)
+    svc.pending_rebase = {"ORN"}
+    svc.normalize_closes = MagicMock(return_value=1)
+    applied = MagicMock(return_value=["ORN"])
+    monkeypatch.setattr("app.services.corporate_actions.apply_recent_splits", applied)
+    assert svc.rebuild_pending() == ["ORN"]
+    svc.normalize_closes.assert_called_once_with(["ORN"])
+    assert applied.call_args.args[1] == ["ORN"]
+    assert svc.pending_rebase == set()
+
+
+def test_update_stock_prices_rebuilds_after_consolidation(db_session):
+    _add_bar(db_session, "ORN", datetime(2026, 12, 4), 0.22)
+    svc = _service(db_session)
+    svc.twelve_data.enabled = False
+    svc.twelve_data.last_rate_limit_message.return_value = None
+    svc.twelve_data.quota_exceeded_message.return_value = None
+    svc._close_corroborated = MagicMock(return_value=True)
+    svc.yfinance.get_latest_bars.return_value = {
+        "ORN": _frame([(datetime(2026, 12, 9), 3.63), (datetime(2026, 12, 10), 3.95)])
+    }
+    svc.rebuild_pending = MagicMock(return_value=["ORN"])
+    assert svc.update_stock_prices(["ORN"]) == 1
+    svc.rebuild_pending.assert_called_once()

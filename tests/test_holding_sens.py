@@ -243,3 +243,42 @@ def test_an_old_suspension_followed_by_prices_has_ended(db_session):
     _store(db_session, "OLD", "Trading statement", 30, "u/o2")
     _bar(db_session, "OLD", 3)
     assert not holding_statuses(db_session, ["OLD"])["OLD"].suspended
+
+
+def test_undated_legacy_rows_are_filled_in_and_dont_block_new_ones(db_session):
+    """183 rows stored undated by an early parser (2026-11-21/22) fell outside
+    the dated dedup prefetch, were re-inserted every run, hit the unique
+    index and rolled back the whole batch - no SENS was stored for 3.5
+    weeks. Now they're filled in silently and new rows still land."""
+    db_session.add(SensAnnouncement(
+        symbol="WEZ", name=None, headline="(SENS)", published_at=None,
+        source_url="u/dealing-4",
+    ))
+    db_session.add(SensAnnouncement(  # history so the new row isn't a backfill
+        symbol="WEZ", name="WESIZWE", headline="Older", source_url="u/older",
+        published_at=utcnow_naive() - timedelta(days=60),
+    ))
+    db_session.commit()
+    pages = {"WEZ": [
+        _row("u/dealing-4", "Dealing in securities by an associate of a director", 30, "WEZ"),
+        _row("u/new", "Trading statement", 1, "WEZ"),
+    ]}
+    assert refresh_holding_announcements(db_session, _collector(pages), symbols=["WEZ"], spacing=0) == 1
+    legacy = db_session.query(SensAnnouncement).filter_by(source_url="u/dealing-4").one()
+    assert legacy.published_at is not None
+    assert legacy.headline == "Dealing in securities by an associate of a director"
+    titles = [n.title for n in db_session.query(Notification).all()]
+    assert titles == ["SENS WEZ: Trading statement"]  # the filled-in row isn't alerted
+
+
+def test_url_stored_under_another_symbol_is_not_reinserted(db_session):
+    """source_url is globally unique - a row stored for a share no longer
+    held must not make the batch fail."""
+    db_session.add(SensAnnouncement(
+        symbol="OLD", headline="Joint announcement", source_url="u/joint",
+        published_at=utcnow_naive() - timedelta(days=5),
+    ))
+    db_session.commit()
+    pages = {"SGP": [_row("u/joint", "Joint announcement", 5), _row("u/own", "Quarterly suspension update", 1)]}
+    assert refresh_holding_announcements(db_session, _collector(pages), symbols=["SGP"], spacing=0) == 1
+    assert db_session.query(SensAnnouncement).filter_by(source_url="u/own").count() == 1

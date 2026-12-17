@@ -10,31 +10,19 @@ from app.collectors.metals_dev import MetalsDevCollector
 from app.collectors.yfinance import YFinanceCollector
 from app.services.commodity_futures import FUTURES, FUTURES_DB_SYMBOLS, refresh_futures
 from app.services.source_health import record_source
+from app.services.metals_dev_rates import (
+    COMMODITY_SYMBOLS, GRAMS_PER_TONNE, refresh_metals_dev, save_latest_rates,
+)
 from app.services.safex_prices import SAFEX_DB_SYMBOLS, SAFEX_GRAINS, cbot_rand_per_tonne, refresh_safex
 from loguru import logger
 
 
-# Commodity symbols tracked on this page: name, the pseudo-symbol their
-# stored bars are keyed under, and the unit their stored close_price is
-# quoted in ("g" = ZAR/gram, "mt" = ZAR/metric tonne). Metals.dev applies
-# the requested unit to every metal, so under unit=g the base-metal spots
-# arrive per gram; they're stored per tonne instead (the market's quote
-# unit - R0.05/g reads as nothing, R 49,000/t is an LME price).
-COMMODITY_SYMBOLS = {
-    "gold": ("Gold", "AV_GOLD", "g"),
-    "silver": ("Silver", "AV_SILVER", "g"),
-    "platinum": ("Platinum", "AV_PLAT", "g"),
-    "palladium": ("Palladium", "AV_PALL", "g"),
-    "copper": ("Copper", "AV_COPPER", "g"),
-    "aluminum": ("Aluminum", "MD_ALUM", "mt"),
-    "nickel": ("Nickel", "MD_NICKEL", "mt"),
-    "zinc": ("Zinc", "MD_ZINC", "mt"),
-    "lead": ("Lead", "MD_LEAD", "mt"),
-}
+# COMMODITY_SYMBOLS (name, stored pseudo-symbol, unit) lives in the
+# Streamlit-free metals_dev_rates service so the updater can refresh it.
 # Commodities with an Alpha Vantage history backfill - the rest build
 # history from the daily Metals.dev snapshots saved on each fetch.
 HISTORICAL_COMMODITIES = {"gold", "silver", "copper"}
-_GRAMS_PER_TONNE = 1_000_000
+_GRAMS_PER_TONNE = GRAMS_PER_TONNE
 _TROY_OZ_GRAMS = 31.1034768
 # Grams per Alpha Vantage source unit: AV quotes gold/silver per troy oz
 # and copper per metric tonne, both in USD. Stored closes are ZAR/gram, so
@@ -163,54 +151,7 @@ def show_commodities(db: Session):
     _render_commodity_charts(db)
 
 
-def _save_latest_rates(db: Session, latest_rates: dict[str, float]) -> None:
-    """Persist Metals.dev's latest snapshot so day-over-day change can be computed.
-
-    Metals.dev only returns a live spot rate with no history, so without
-    storing each fetch there is nothing to diff against for a daily change.
-    """
-    if not latest_rates:
-        return
-
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
-    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-
-    for api_symbol, rate in latest_rates.items():
-        meta = COMMODITY_SYMBOLS.get(api_symbol)
-        if not meta:
-            continue
-        name, yf_symbol, unit = meta
-        close = rate * _GRAMS_PER_TONNE if unit == "mt" else rate
-
-        stock = db.query(Stock).filter(Stock.symbol == yf_symbol).first()
-        if not stock:
-            stock = Stock(symbol=yf_symbol, name=name)
-            db.add(stock)
-            db.flush()
-
-        existing_today = db.query(StockPrice).filter(
-            StockPrice.symbol == yf_symbol,
-            StockPrice.timestamp >= today_start,
-        ).order_by(StockPrice.timestamp.desc()).first()
-
-        if existing_today:
-            existing_today.close_price = close
-            # Keep the bar keyed to day-midnight like every other write path;
-            # fetched_at carries the actual refresh instant.
-            existing_today.timestamp = today_start
-            existing_today.fetched_at = now
-        else:
-            # fetched_at must be set here too: without it the staleness check
-            # reads the day-midnight timestamp as ancient and pays for a
-            # refetch on the very next render.
-            db.add(StockPrice(stock_id=stock.id, symbol=yf_symbol, timestamp=today_start,
-                            close_price=close, fetched_at=now))
-
-    try:
-        db.commit()
-    except IntegrityError:
-        # A concurrent render wrote today's bar first - keep theirs.
-        db.rollback()
+_save_latest_rates = save_latest_rates  # re-exported for tests
 
 
 def _ensure_commodity_stocks(db: Session) -> None:
@@ -250,20 +191,11 @@ def _refresh_commodity_prices(db: Session) -> tuple[int, int]:
     else:
         saved += safex_written
 
-    api_collector = MetalsDevCollector()
-    if api_collector.enabled:
-        try:
-            latest_rates = api_collector.get_latest_rates()
-            _save_latest_rates(db, latest_rates)
-            record_source(db, "metals_dev", bool(latest_rates), None if latest_rates else "no rates returned (see log)")
-            if latest_rates:
-                saved += len(latest_rates)
-            else:
-                failures += 1
-        except Exception as e:
-            failures += 1
-            logger.error(f"Failed to fetch latest commodity rates: {e}")
-            record_source(db, "metals_dev", False, e.__class__.__name__)
+    metals_written = refresh_metals_dev(db)
+    if metals_written is None:
+        failures += 1
+    else:
+        saved += metals_written
 
     historical_collector = AlphaVantageCollector()
     if historical_collector.enabled:

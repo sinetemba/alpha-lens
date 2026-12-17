@@ -198,6 +198,31 @@ def test_historical_catch_up_is_throttled(service):
     service._update_historical.assert_called_once()
 
 
+@pytest.fixture
+def weekly_service(session_factory):
+    svc = UpdaterService()
+    svc._weekly_cleanup = MagicMock(return_value=True)
+    return svc
+
+
+def test_weekly_catch_up_runs_when_sunday_was_slept_through(weekly_service, db):
+    """The Sunday 02:00 slot is nearly always missed on a desktop - the split
+    check inside it then never ran (ORN's consolidation, Dec 2026)."""
+    db.add(UpdaterRun(job_name="weekly_cleanup", success=True, finished_at=_utcnow() - timedelta(days=12)))
+    db.commit()
+    weekly_service._weekly_catch_up_if_due()
+    weekly_service._weekly_cleanup.assert_called_once()
+    weekly_service._weekly_catch_up_if_due()  # throttled
+    weekly_service._weekly_cleanup.assert_called_once()
+
+
+def test_weekly_catch_up_skips_after_recent_success(weekly_service, db):
+    db.add(UpdaterRun(job_name="weekly_cleanup", success=True, finished_at=_utcnow() - timedelta(days=3)))
+    db.commit()
+    weekly_service._weekly_catch_up_if_due()
+    weekly_service._weekly_cleanup.assert_not_called()
+
+
 def test_historical_job_does_not_overlap(session_factory):
     svc = UpdaterService()
     svc._historical_lock.acquire()

@@ -68,6 +68,9 @@ class DataService:
         # Symbols whose dividend fetch raised this run - surfaced in the
         # daily_historical run detail instead of being silently swallowed.
         self.last_failed_dividend_symbols: List[str] = []
+        # Symbols whose corroborated large move means Yahoo has re-based the
+        # whole history (split/consolidation) - rebuilt by rebuild_pending().
+        self.pending_rebase: set = set()
 
     # Total wall-clock the batch history job may spend on Twelve Data before
     # the remaining symbols fall through to Yahoo (see its call site).
@@ -145,13 +148,19 @@ class DataService:
                         logger.error(
                             f"{symbol}: Twelve Data quote rejected and Yahoo returned nothing usable"
                         )
-                    else:
-                        logger.error(f"Failed to get price for {symbol} from both sources")
+                    # else: summarised in one line after the loop - a
+                    # per-symbol ERROR was the bulk of the error log.
             except Exception as e:
                 self.last_failed_symbols.append(symbol)
                 logger.error(f"Error saving price for {symbol}: {e}")
                 self.db.rollback()
 
+        no_data = [s for s in self.last_failed_symbols if s not in td_rejected]
+        if no_data:
+            logger.warning(
+                f"No price from any source for {len(no_data)} symbol(s): {', '.join(no_data)}"
+            )
+        self._rebuild_pending_safely()
         logger.info(f"Updated prices for {updated_count}/{len(symbols)} symbols")
 
         self.quota_message = self.twelve_data.last_rate_limit_message() or self.twelve_data.quota_exceeded_message()
@@ -323,6 +332,61 @@ class DataService:
             return 1.0, prev.close_price
         return self._unit_factor(symbol, close, prev.close_price), prev.close_price
 
+    def _rebuild_pending_safely(self) -> None:
+        """rebuild_pending() for the end of a save pass - never raises."""
+        if not self.pending_rebase:
+            return
+        try:
+            self.rebuild_pending()
+        except Exception as e:
+            self.db.rollback()
+            logger.error(f"History rebuild after a large move failed: {e}")
+
+    def _is_rebased_tail(self, ordered: list, rejected_ts: set, records_by_ts: dict) -> bool:
+        """True when 2+ rejected bars are the batch's whole tail on one scale.
+
+        Every bar from the first rejected one to the newest must be rejected
+        and the rejected closes must agree with each other (within
+        MAX_CLOSE_RATIO) - a one-way re-scale, as after a split. Interleaved
+        good/bad bars or wildly scattered closes are a feed problem.
+        """
+        if len(rejected_ts) < 2:
+            return False
+        first = min(rejected_ts)
+        tail = [ts for ts in ordered if ts >= first]
+        if set(tail) != rejected_ts:
+            return False
+        closes = [self._to_float(records_by_ts[ts].get("close")) for ts in tail]
+        closes = [c for c in closes if c and c > 0]
+        return len(closes) >= 2 and self._ratio_ok(max(closes), min(closes))
+
+    def rebuild_pending(self) -> List[str]:
+        """Rebuild stored history for symbols flagged in `pending_rebase`.
+
+        After a split/consolidation Yahoo serves the whole history on the new
+        scale; the stored bars before the event are on the old one, so
+        returns/indicators/charts would show a fake 20x jump. Rewriting from
+        the adjusted series (normalize_closes) puts every bar on one scale,
+        then held quantities get the split applied. Commits; best-effort.
+        """
+        symbols = sorted(self.pending_rebase)
+        self.pending_rebase.clear()
+        if not symbols:
+            return []
+        logger.info(f"Rebuilding history after a corroborated large move: {symbols}")
+        self.normalize_closes(symbols)
+        try:
+            from app.services.corporate_actions import apply_recent_splits
+            applied = apply_recent_splits(
+                self.db, symbols, (utcnow_naive() - timedelta(days=60)).date()
+            )
+            if applied:
+                logger.info(f"Applied stock splits for {applied}")
+        except Exception as e:
+            self.db.rollback()
+            logger.warning(f"Split check after rebuild failed for {symbols}: {e}")
+        return symbols
+
     def _rescale_record(self, record: Dict, factor: float) -> None:
         """Multiply all numeric OHLC fields in a record dict by `factor`."""
         for key in self._PRICE_FIELDS:
@@ -470,7 +534,8 @@ class DataService:
                         f"{symbol} closed at {format_price(close)} on {timestamp:%Y-%m-%d} vs the previous "
                         f"close of {format_price(prev_close)} - implausible on its own but corroborated by "
                         "the alternate data source. Possibly a market crash or corporate action "
-                        "(split/consolidation). Historical bars are NOT adjusted for corporate actions."
+                        "(split/consolidation) - the stored history is rebuilt from the adjusted series "
+                        "and held quantities are checked for a split."
                     ),
                     stock_symbol=symbol,
                 )
@@ -511,6 +576,7 @@ class DataService:
                     "(possible crash or corporate action)"
                 )
                 self._notify_bar_rejection(symbol, timestamp, close, prev_close, accepted=True)
+                self.pending_rebase.add(symbol)
                 return True
             logger.warning(
                 f"Rejecting {symbol} close {close} @ {timestamp:%Y-%m-%d}: "
@@ -748,18 +814,30 @@ class DataService:
             # Same corroboration rule as the single-bar path - but only a
             # lone rejected bar can be a crash; sustained divergence across
             # several bars is a unit/feed problem, not a market event.
-            corroborated = (
-                len(rejected_ts) == 1
-                and self._close_corroborated(symbol, newest_bad, bad_close, source)
+            # A lone rejected bar may be a crash. Several rejected bars are a
+            # feed/unit problem UNLESS they form one consistent new scale
+            # running through to the newest bar - a split/consolidation
+            # (Yahoo back-adjusts the whole history). ORN's 1:20
+            # consolidation (2026-12-09) was rejected every run for two
+            # weeks when only a lone bar could be corroborated.
+            checkable = len(rejected_ts) == 1 or self._is_rebased_tail(
+                ordered, rejected_ts, records_by_ts
+            )
+            corroborated = checkable and self._close_corroborated(
+                symbol, newest_bad, bad_close, source
             )
             if corroborated:
                 logger.warning(
-                    f"{symbol} @ {newest_bad:%Y-%m-%d}: close {bad_close} implausible "
-                    "but corroborated by alternate source - accepting "
-                    "(possible crash or corporate action)"
+                    f"{symbol}: {len(rejected_ts)} bar(s) from "
+                    f"{min(rejected_ts):%Y-%m-%d} (newest close {bad_close}) implausible "
+                    "but corroborated by alternate source - accepting (possible crash "
+                    "or corporate action); stored history will be rebuilt"
                 )
                 self._notify_bar_rejection(symbol, newest_bad, bad_close, ref_close, accepted=True)
-                rejected_ts.discard(newest_bad)
+                # Harmless after a crash (Yahoo's history is unchanged, the
+                # rebuild rewrites the same values); essential after a split.
+                self.pending_rebase.add(symbol)
+                rejected_ts.clear()
             else:
                 logger.warning(
                     f"Rejecting {len(rejected_ts)} {symbol} bar(s): implausible vs "
@@ -1361,6 +1439,7 @@ class DataService:
             logger.info(f"Saved {saved} historical data points for {symbol} from Yahoo Finance")
             self._update_technical_indicators(symbol, full=backfill, tail=len(records))
             self.db.commit()
+            self._rebuild_pending_safely()
             return saved
 
         logger.error(f"Failed to get historical data for {symbol}")
@@ -1508,6 +1587,7 @@ class DataService:
                     logger.error(f"Historical update failed for {symbol}: {e}")
                     self.db.rollback()
 
+        self._rebuild_pending_safely()
         return results, failed
 
     def normalize_closes(self, symbols: List[str], years: int = 20) -> int:

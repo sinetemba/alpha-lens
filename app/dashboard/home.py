@@ -1,7 +1,7 @@
 import re
 import pandas as pd
 import streamlit as st
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
 from sqlalchemy.exc import IntegrityError
@@ -169,6 +169,13 @@ def _render_home(db: Session):
     ))
 
     render_updater_status_banner(db)
+    issues = _data_health_issues(db, tuple(sorted({h.symbol for h in holdings})))
+    if issues:
+        st.warning(
+            "**Data health** - some figures below may be out of date:\n"
+            + "\n".join(f"- {issue}" for issue in issues)
+            + "\n\nDetails: Settings → Data source health."
+        )
     _render_home_refresh_control(db, refresh_symbols)
 
     # Get latest market data
@@ -190,6 +197,9 @@ def _render_home(db: Session):
                 help="Total gain/loss vs what you paid - not today's move "
                      "(that's Daily Gain).",
             )
+            stale_note = _holdings_sync_note(db)
+            if stale_note:
+                st.caption(stale_note)
         else:
             # "R 0.00" looked like a real value; make the empty state explicit.
             st.metric(label="Portfolio Value", value="—")
@@ -307,6 +317,84 @@ def _portfolio_holdings(db: Session) -> list:
         ).all()
         if is_jse_tracked_account(h.account_type)
     ]
+
+
+# A source must fail this long before Home mentions it (one bad run is noise).
+_HEALTH_FAILING_AFTER = timedelta(hours=12)
+# Held shares that priced within this window but not in the last
+# _STALE_BAR_SESSIONS sessions went stale recently - actionable (ORN froze
+# for two weeks in Dec 2026 with only a Notifications entry). Long-dead
+# ones (suspended/delisted) are covered by the Portfolio page's notices.
+_HEALTH_RECENT_DAYS = 60
+
+
+@st.cache_data(ttl=300, show_spinner=False, hash_funcs={Session: lambda db: id(db.bind)})
+def _data_health_issues(db: Session, held_symbols: tuple) -> list[str]:
+    """One-line problems worth seeing on Home: failing sources, frozen prices."""
+    from sqlalchemy import func
+    from app.services.source_health import source_statuses
+
+    issues = []
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    try:
+        for status in source_statuses(db):
+            failing = status.failing_for(now)
+            if not status.ok and failing is not None and failing >= _HEALTH_FAILING_AFTER:
+                since = _to_display_tz(status.failing_since).strftime("%d %b") if status.failing_since else "a while"
+                issues.append(f"{status.label}: failing since {since}")
+    except Exception:
+        db.rollback()
+
+    if held_symbols:
+        cutoff = now - timedelta(days=_HEALTH_RECENT_DAYS)
+        try:
+            rows = db.query(StockPrice.symbol, func.max(StockPrice.timestamp)).join(
+                Stock, Stock.symbol == StockPrice.symbol
+            ).filter(
+                StockPrice.symbol.in_(held_symbols),
+                Stock.is_active == True,  # noqa: E712
+                StockPrice.timestamp >= cutoff,
+            ).group_by(StockPrice.symbol).all()
+        except Exception:
+            db.rollback()
+            rows = []
+        today = _today_sast()
+        frozen = sorted(
+            symbol for symbol, latest in rows
+            if latest and trading_sessions_between(latest.date(), today) >= _STALE_BAR_SESSIONS
+        )
+        if frozen:
+            issues.append(f"No new price for {_STALE_BAR_SESSIONS}+ trading days: {', '.join(frozen)}")
+    return issues
+
+
+# EasyEquities normally syncs ~daily; older than this, say so on Home.
+_HOLDINGS_SYNC_STALE_DAYS = 2
+
+
+@st.cache_data(ttl=300, show_spinner=False, hash_funcs={Session: lambda db: id(db.bind)})
+def _holdings_sync_note(db: Session) -> Optional[str]:
+    """Caption when share quantities come from an old EasyEquities sync.
+
+    Prices on Home are fresh stored closes, but quantities only change on
+    a sync - while EE was locked (Dec 2026) the values silently assumed no
+    trades for two weeks. Only shown when holdings were EE-synced at all.
+    """
+    from app.services.source_health import last_success
+    has_ee = db.query(PortfolioHolding.id).filter(
+        PortfolioHolding.account_type != "Manual"
+    ).first()
+    if not has_ee:
+        return None
+    synced = last_success(db, "easyequities")
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    if synced is not None and now - synced <= timedelta(days=_HOLDINGS_SYNC_STALE_DAYS):
+        return None
+    when = _to_display_tz(synced).strftime("%d %b") if synced else "over 30 days ago"
+    return (
+        f"⚠️ Share quantities from the last EasyEquities sync ({when}) - "
+        "trades since then aren't included."
+    )
 
 
 def _holdings_market_value(db: Session, holdings) -> float:

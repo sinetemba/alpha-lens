@@ -31,6 +31,24 @@ ACTION_PREFIX = "Action may be needed"
 _PAGE_SIZE = 50
 
 
+def _group_repeats(rows: list) -> list[tuple]:
+    """Collapse repeats of the same alert into (newest, [older...]) groups.
+
+    "Data source failing: EasyEquities" daily and "Suspicious price
+    rejected: ORN" every run filled the page with copies of one issue
+    (Dec 2026). Keyed on (type, title, symbol); `rows` are newest first, so
+    each group's head is its newest row and group order follows it.
+    """
+    groups: dict = {}
+    for n in rows:
+        key = (n.type, n.title, n.stock_symbol)
+        if key in groups:
+            groups[key][1].append(n)
+        else:
+            groups[key] = (n, [])
+    return list(groups.values())
+
+
 def _action_needed(n) -> bool:
     return (n.title or "").startswith(ACTION_PREFIX)
 
@@ -154,8 +172,8 @@ def show_notifications(db: Session):
         if rest:
             st.markdown("#### Everything else")
 
-    for n in rest:
-        _render_notification(db, n)
+    for n, older in _group_repeats(rest):
+        _render_notification(db, n, older)
 
     if total > shown:
         if st.button(
@@ -167,16 +185,28 @@ def show_notifications(db: Session):
             st.rerun()
 
 
-def _render_notification(db: Session, n) -> None:
-    """One notification as an expander (decision-type ones open by default)."""
+def _render_notification(db: Session, n, older: list = ()) -> None:
+    """One notification as an expander (decision-type ones open by default).
+
+    `older` are earlier repeats of the same alert, shown as a count and
+    marked read/unread together with it.
+    """
     title = n.title or "Notification"
     direction = "📈" if "increase" in title.lower() else ("📉" if "decrease" in title.lower() else None)
     icon = direction or _TYPE_ICONS.get(n.type, "🔔")
     read_marker = "🔵" if not n.is_read else "⚪"
     when = _to_display_tz(n.created_at).strftime("%d %b %Y %H:%M") if n.created_at else ""
     symbol = f" · {n.stock_symbol}" if n.stock_symbol else ""
+    group = [n, *older]
+    repeats = ""
+    if older:
+        first = min((o.created_at for o in older if o.created_at), default=None)
+        since = f" since {_to_display_tz(first).strftime('%d %b')}" if first else ""
+        repeats = f" (×{len(group)}{since})"
+    if any(not g.is_read for g in group):
+        read_marker = "🔵"
 
-    with st.expander(f"{read_marker} {icon} {title}{symbol} — {when}", expanded=_action_needed(n) and not n.is_read):
+    with st.expander(f"{read_marker} {icon} {title}{symbol}{repeats} — {when}", expanded=_action_needed(n) and not n.is_read):
         st.markdown(n.message or "")
         meta = [f"type: {n.type or 'unknown'}"]
         if n.is_sent:
@@ -205,10 +235,14 @@ def _render_notification(db: Session, n) -> None:
                 details = n.meta_data
             st.caption(f"details: {details}")
 
-        if not n.is_read:
-            if st.button("Mark as read", key=f"mark_read_{n.id}"):
-                n.is_read = True
-                n.read_at = utcnow_naive()
+        if any(not g.is_read for g in group):
+            label = "Mark as read" if not older else f"Mark all {len(group)} as read"
+            if st.button(label, key=f"mark_read_{n.id}"):
+                now = utcnow_naive()
+                for g in group:
+                    if not g.is_read:
+                        g.is_read = True
+                        g.read_at = now
                 db.commit()
                 st.rerun()
         else:

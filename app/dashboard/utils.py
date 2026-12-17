@@ -438,6 +438,40 @@ def format_twelve_data_quota() -> Optional[str]:
         return None
 
 
+def _render_stale_code_notice(db: Session) -> None:
+    """Say when the dashboard or the updater daemon runs pre-change code.
+
+    Both processes load the app once and run for days; a fix on disk does
+    nothing until they restart (the daemon kept retrying a retired login
+    for hours on 2026-12-17). The daemon records its code fingerprint in an
+    `updater_started` heartbeat at startup.
+    """
+    from app.utils.code_version import code_changed_since_start, code_fingerprint
+
+    stale = []
+    if code_changed_since_start():
+        stale.append("AlphaLensDashboard")
+    try:
+        started = (
+            db.query(UpdaterRun)
+            .filter(UpdaterRun.job_name == "updater_started")
+            .order_by(UpdaterRun.finished_at.desc())
+            .first()
+        )
+    except Exception:
+        db.rollback()
+        started = None
+    if started is not None and started.detail and started.detail != code_fingerprint():
+        stale.append("AlphaLensUpdater")
+    if stale:
+        tasks = " and ".join(stale)
+        st.info(
+            f"🔄 The code changed after {tasks} started - restart "
+            f"{'them' if len(stale) > 1 else 'it'} to run the new version: "
+            + "; ".join(f"`schtasks /end /tn {t}` then `schtasks /run /tn {t}`" for t in stale)
+        )
+
+
 def render_updater_status_banner(db: Session) -> None:
     """Warn when the headless updater's heartbeat says prices aren't refreshing.
 
@@ -446,6 +480,7 @@ def render_updater_status_banner(db: Session) -> None:
     different DB): a once-per-session info note is shown so a fresh install
     knows where prices come from instead of silently showing stale data.
     """
+    _render_stale_code_notice(db)
     latest = (
         db.query(UpdaterRun)
         .filter(UpdaterRun.job_name == "price_news_update")

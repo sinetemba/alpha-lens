@@ -273,6 +273,65 @@ is announced so they can subscribe during the offer window (before listing day).
   a PC asleep at 18:00 caught up the next morning before that day's SAFEX
   prices (published ~12:45) existed. They still also run in the 18:00 job.
 
+## Review round 5 fixes (2026-12-17)
+
+- **Splits/consolidations are accepted, then history is rebuilt:** ORN's 1:20
+  consolidation (ex 2026-12-09, Yahoo split ratio 0.05) put every new bar
+  ~18x above the stored R0.22, and `_bulk_save_stock_prices` rejected it
+  every run for two weeks - only a LONE rejected bar was ever cross-checked.
+  Now several rejected bars are cross-checked too when they are the batch's
+  whole tail AND agree with each other (`_is_rebased_tail`); corroborated ->
+  accepted and queued in `DataService.pending_rebase`. Any corroborated large
+  move (single bar too) queues it. `rebuild_pending()` (run at the end of
+  `update_stock_prices`/`update_historical_data[_batch]`) rewrites the whole
+  stored series from Yahoo's adjusted history (`normalize_closes`) and runs
+  `apply_recent_splits` for the symbol (60-day window). ORN repaired live:
+  holding 9,251.74 -> 462.59 shares (cost R0.364 -> R7.28), every bar
+  rescaled.
+- **Weekly job catch-up:** the Sunday 02:00 weekly cleanup (news/notification
+  pruning + holdings split check) had NO successful run in the 90-day
+  heartbeat history - slept through every week. `_weekly_catch_up_if_due`
+  (minute loop) runs it when no success is newer than 8 days; the split
+  window is 30 days (idempotent via the logged split row).
+- **SENS for held shares were not stored 2026-11-23 .. 2026-12-17:** 183
+  rows saved undated (headline "(SENS)") by an early parser fell outside the
+  dedup prefetch (`published_at >= 2y ago` drops NULLs), were re-inserted
+  each run, hit the unique `source_url` index and the rollback discarded
+  the WHOLE batch ("hit a concurrent write" in the log). Dedup is now on the
+  exact fetched URLs (any symbol, any date); undated rows are filled in
+  silently when Moneyweb lists them again; a real concurrent write retries
+  row by row with savepoints.
+- **Metals.dev in the daily job:** `services/metals_dev_rates.py`
+  (`refresh_metals_dev`, `COMMODITY_SYMBOLS`, `save_latest_rates` -
+  Streamlit-free; the Commodities page re-exports them). Before, only the page
+  fetched them and AV_*/MD_* froze from 2026-11-26. One request/day (free
+  tier ~100/month). XAU_ZAR/XAG_ZAR are only persisted when you hold bullion
+  (net-worth path) or open the Krugerrands page - by design.
+- **Startup no longer waits for the job lock when nothing changed:**
+  `init_database` records `init_<hash>` in schema_meta (`_init_fingerprint`:
+  model tables/columns/indexes + init_db.py source + COMPANY_NAME_OVERRIDES)
+  and skips straight out when it matches. The marker is written only when
+  `_init_complete()` verifies every model column and repair key exists - a
+  swallowed step failure retries on the next start.
+- **Stale code notice:** `app/utils/code_version.py` fingerprints the source
+  files' mtimes at import. The daemon writes an `updater_started` heartbeat
+  with its fingerprint (and logs once when files change under it); the
+  dashboard's status banner says which task (Dashboard/Updater) needs a
+  restart. On 2026-12-17 the daemon ran the retired EE password login for
+  hours after the cookie-login change landed.
+- **Home:** a "Data health" warning lists sources failing 12h+ and held
+  active shares that priced in the last 60 days but not in the last 5
+  sessions; under Portfolio Value a caption says when share quantities come
+  from an EasyEquities sync older than 2 days (prices on Home are fresh
+  stored closes; quantities only change on a sync).
+- **Notifications:** repeats of one alert (type, title, symbol) collapse into
+  one row "(xN since <date>)"; "Mark all N as read" covers the group.
+- `update_stock_prices` logs ONE "No price from any source for N symbol(s)"
+  warning per run instead of an ERROR per symbol (was the bulk of app.log).
+- Not changed: waking the PC for the 09/13/17h slots. The schedule lives
+  inside the daemon (APScheduler), so it would need separate wake-timer
+  tasks - the catch-up loop covers missed slots instead.
+
 ## SENS for held shares (suspensions, corporate actions)
 
 Added 2026-11-22 after SGP (Sail Mining) showed as a R0 holding with no

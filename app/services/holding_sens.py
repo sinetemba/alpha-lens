@@ -99,20 +99,12 @@ def refresh_holding_announcements(db: Session, collector=None, symbols=None,
     if not symbols:
         return 0
 
-    # Scope the dedup prefetch to the symbols being refreshed - an
-    # unbounded .all() loads every stored URL on every daily run as the
-    # table grows. The unique index on source_url is the backstop.
-    known_urls = {
-        u for (u,) in db.query(SensAnnouncement.source_url).filter(
-            SensAnnouncement.symbol.in_(symbols),
-            SensAnnouncement.published_at >= utcnow_naive() - timedelta(days=2 * 365),
-        ).all()
-    }
     has_history = {s for (s,) in db.query(SensAnnouncement.symbol).distinct().all()}
     now = utcnow_naive()
     notifier = NotificationService(db)
-    stored, failed, alerts = 0, [], []
+    stored, failed, alerts, new_rows = 0, [], [], []
 
+    fetched = []  # (symbol, row, backfill)
     for i, symbol in enumerate(symbols):
         if i and spacing:
             time.sleep(spacing)
@@ -121,27 +113,71 @@ def refresh_holding_announcements(db: Session, collector=None, symbols=None,
             failed.append(symbol)
             continue
         backfill = symbol not in has_history
-        for row in rows:
-            url, headline = row.get("source_url"), row.get("headline")
-            if not url or not headline or url in known_urls:
-                continue
-            known_urls.add(url)
-            published = _to_naive_utc(row.get("published_at"))
-            ann = SensAnnouncement(
-                symbol=symbol, name=row.get("name"), headline=headline[:500],
-                published_at=published, source_url=url[:1000],
-            )
-            db.add(ann)
-            stored += 1
-            if not backfill or (published and now - published <= BACKFILL_ALERT_WINDOW):
-                alerts.append(ann)
+        fetched.extend((symbol, row, backfill) for row in rows)
+
+    # Dedup on exactly the fetched URLs (source_url is globally unique). The
+    # old prefetch was scoped to held symbols AND published_at within 2 years
+    # - its `>=` filter dropped the 183 undated rows stored on 2026-11-21/22,
+    # so every run re-inserted them, hit the unique index and rolled back the
+    # WHOLE batch: no SENS was stored from 2026-11-23 to 2026-12-17.
+    urls = list({row["source_url"][:1000] for _, row, _ in fetched if row.get("source_url")})
+    existing = {}
+    for start in range(0, len(urls), 500):
+        for ann in db.query(SensAnnouncement).filter(
+            SensAnnouncement.source_url.in_(urls[start:start + 500])
+        ).all():
+            existing[ann.source_url] = ann
+
+    for symbol, row, backfill in fetched:
+        url, headline = row.get("source_url"), row.get("headline")
+        if not url or not headline:
+            continue
+        url = url[:1000]
+        published = _to_naive_utc(row.get("published_at"))
+        known = existing.get(url)
+        if known is not None:
+            # An early parser stored rows undated with a "(SENS)" headline -
+            # fill them in silently (they're old news, never alert them).
+            if known.published_at is None and published is not None:
+                known.published_at = published
+                known.headline = headline[:500]
+                known.name = known.name or row.get("name")
+            continue
+        ann = SensAnnouncement(
+            symbol=symbol, name=row.get("name"), headline=headline[:500],
+            published_at=published, source_url=url,
+        )
+        db.add(ann)
+        existing[url] = ann
+        new_rows.append(ann)
+        stored += 1
+        if not backfill or (published and now - published <= BACKFILL_ALERT_WINDOW):
+            alerts.append(ann)
     try:
         db.commit()
     except IntegrityError:
-        # A concurrent refresh stored some of these first - keep theirs, no alerts.
+        # A truly concurrent refresh stored some of these first. Retry row by
+        # row so one duplicate can't discard every other new announcement.
+        rows = [
+            dict(symbol=a.symbol, name=a.name, headline=a.headline,
+                 published_at=a.published_at, source_url=a.source_url)
+            for a in new_rows
+        ]
+        alert_urls = {a.source_url for a in alerts}
         db.rollback()
-        logger.warning("SENS refresh hit a concurrent write; skipping alerts this run")
+        logger.warning("SENS refresh hit a concurrent write; retrying row by row")
         alerts, stored = [], 0
+        for values in rows:
+            ann = SensAnnouncement(**values)
+            try:
+                with db.begin_nested():
+                    db.add(ann)
+            except IntegrityError:
+                continue  # the other writer has it (and alerts it)
+            stored += 1
+            if ann.source_url in alert_urls:
+                alerts.append(ann)
+        db.commit()
 
     for ann in alerts:
         _notify(db, notifier, collector, ann)

@@ -431,8 +431,93 @@ def _seed_default_stocks() -> None:
         db.close()
 
 
+def _init_fingerprint() -> str:
+    """Hash of everything init_database() applies.
+
+    Model tables/columns/indexes, this module's source (new repair passes,
+    index rules) and the stock-name overrides it backfills. When the stored
+    marker matches, every step is already applied and startup can skip the
+    job lock - before this, every dashboard/daemon start queued behind the
+    10+ minute daily historical job just to re-confirm nothing had changed
+    (and timed out: "Database init failed", 2026-12-17).
+    """
+    import hashlib
+    from pathlib import Path
+    from app.services.data_service import COMPANY_NAME_OVERRIDES
+
+    digest = hashlib.sha256()
+    for table in sorted(Base.metadata.tables.values(), key=lambda t: t.name):
+        digest.update(table.name.encode())
+        for column in table.columns:
+            digest.update(f"{column.name}:{column.type!r}:{column.nullable}".encode())
+        for index in sorted(table.indexes, key=lambda i: i.name or ""):
+            digest.update(f"{index.name}:{[c.name for c in index.columns]}:{index.unique}".encode())
+    digest.update(Path(__file__).read_bytes())
+    digest.update(repr(sorted(COMPANY_NAME_OVERRIDES.items())).encode())
+    return f"init_{digest.hexdigest()[:24]}"
+
+
+def _init_already_applied(key: str) -> bool:
+    """True when this exact init fingerprint was applied - never raises."""
+    db = SessionLocal()
+    try:
+        return db.get(SchemaMeta, key) is not None
+    except Exception:
+        # Fresh database (no schema_meta yet) or unreachable - full path.
+        return False
+    finally:
+        db.close()
+
+
+def _init_complete() -> bool:
+    """Every model column exists and every one-time repair is recorded.
+
+    The steps swallow their own errors (a failed repair must not stop
+    startup), so the fingerprint is only recorded when they verifiably all
+    landed - otherwise the fast path would never retry a failed step.
+    """
+    from sqlalchemy import inspect
+    try:
+        inspector = inspect(engine)
+        for table in Base.metadata.tables.values():
+            existing = {c["name"] for c in inspector.get_columns(table.name)}
+            if any(column.name not in existing for column in table.columns):
+                return False
+        db = SessionLocal()
+        try:
+            return all(
+                db.get(SchemaMeta, key) is not None
+                for key in (_NORMALIZE_BARS_KEY, _OPENING_BUYS_KEY, _COMMODITY_UNITS_KEY)
+            )
+        finally:
+            db.close()
+    except Exception:
+        return False
+
+
+def _mark_init_applied(key: str) -> None:
+    if not _init_complete():
+        print("Init steps incomplete - not recording the fingerprint (will retry next start).")
+        return
+    db = SessionLocal()
+    try:
+        if db.get(SchemaMeta, key) is None:
+            db.add(SchemaMeta(key=key))
+            db.commit()
+    except Exception as e:
+        db.rollback()
+        print(f"Could not record init fingerprint: {e}")
+    finally:
+        db.close()
+
+
 def init_database(lock_timeout: float = 600):
     """Initialize the database with tables and seed data."""
+    fingerprint = _init_fingerprint()
+    if _init_already_applied(fingerprint):
+        # Schema, repairs and seed already applied by this exact code - no
+        # DDL to race, so no need to wait for the job lock.
+        return
     print("Initializing database...")
     # Serialise the schema migration + one-time repairs under the job lock:
     # the dashboard, daemon and one-shot scripts can all start at once, and
@@ -461,6 +546,7 @@ def init_database(lock_timeout: float = 600):
         _backfill_opening_buys()
         _repair_commodity_units()
         _seed_default_stocks()
+        _mark_init_applied(fingerprint)
     finally:
         if JOB_LOCK is not None:
             JOB_LOCK.release()

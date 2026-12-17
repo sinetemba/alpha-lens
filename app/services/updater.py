@@ -407,6 +407,11 @@ class UpdaterService:
     # than this - a day plus slack, so the scheduled run normally wins.
     HISTORICAL_MAX_AGE = timedelta(hours=26)
     HISTORICAL_RETRY_SECONDS = 60 * 60
+    # Sunday 02:00 is nearly always slept through on a desktop - the weekly
+    # job (news/notification pruning + the holdings split check) did not run
+    # for 2+ weeks before this catch-up existed, so ORN's 1:20 consolidation
+    # never reached the holding's quantity.
+    WEEKLY_MAX_AGE = timedelta(days=8)
     # Class-level: the Windows service restart loop builds a fresh
     # UpdaterService per retry, so an instance flag would never latch.
     _logging_configured = False
@@ -421,6 +426,7 @@ class UpdaterService:
         self._historical_lock = threading.Lock()
         self._last_catch_up_attempt: Optional[datetime] = None
         self._last_historical_attempt: Optional[datetime] = None
+        self._last_weekly_attempt: Optional[datetime] = None
         self._last_backup_attempt: Optional[datetime] = None
         # pg_dump runs on a worker thread so the minute loop keeps ticking.
         self._backup_running = False
@@ -660,6 +666,16 @@ class UpdaterService:
             except Exception as e:
                 db.rollback()
                 logger.warning(f"Commodity futures refresh failed: {e}")
+            # Metals.dev spot snapshots (gold..lead) - one request a day (free
+            # tier ~100/month). Before this only the Commodities page fetched
+            # them, so the series froze whenever the page went unopened.
+            try:
+                from app.services.metals_dev_rates import refresh_metals_dev
+                if refresh_metals_dev(db) is None:
+                    logger.warning("Metals.dev refresh failed")
+            except Exception as e:
+                db.rollback()
+                logger.warning(f"Metals.dev refresh failed: {e}")
             # SENS announcements for held shares (suspensions, offers,
             # delistings...) - one Moneyweb company page per holding.
             try:
@@ -788,6 +804,32 @@ class UpdaterService:
         if not self._update_historical():
             logger.warning("Historical catch-up did not complete successfully")
 
+    def _weekly_catch_up_if_due(self) -> None:
+        """Run the weekly cleanup when no successful run is newer than 8 days."""
+        now = datetime.now(timezone.utc)
+        if (
+            self._last_weekly_attempt is not None
+            and (now - self._last_weekly_attempt).total_seconds() < self.HISTORICAL_RETRY_SECONDS
+        ):
+            return
+        db = SessionLocal()
+        try:
+            last_ok = db.query(func.max(UpdaterRun.finished_at)).filter(
+                UpdaterRun.job_name == "weekly_cleanup",
+                UpdaterRun.success == True,
+            ).scalar()
+        except Exception as e:
+            logger.warning(f"Weekly catch-up check failed: {e}")
+            return
+        finally:
+            db.close()
+        if last_ok is not None and now - last_ok.replace(tzinfo=timezone.utc) <= self.WEEKLY_MAX_AGE:
+            return
+        self._last_weekly_attempt = now
+        logger.info(f"No successful weekly cleanup since {last_ok or 'ever'} - running catch-up")
+        if not self._weekly_cleanup():
+            logger.warning("Weekly catch-up did not complete successfully")
+
     @_with_process_lock("Weekly cleanup", run_name="weekly_cleanup")
     def _weekly_cleanup(self) -> bool:
         """Weekly job: delete old news articles and old notifications."""
@@ -810,8 +852,8 @@ class UpdaterService:
                 f"{deleted_notifications} old notifications"
             )
             # Stock splits rescale holdings (~a few per year); the weekly
-            # cadence bounds the check window to ~10 days instead of a Yahoo
-            # call per symbol on every daily run.
+            # cadence (with the minute-loop catch-up) keeps it to ~42 Yahoo calls a week instead of
+            # one per held symbol on every daily run.
             try:
                 from app.services.corporate_actions import apply_recent_splits
                 from app.models.portfolio import PortfolioHolding
@@ -821,7 +863,9 @@ class UpdaterService:
                 if held_symbols:
                     split_symbols = apply_recent_splits(
                         db, held_symbols,
-                        (utcnow_naive() - timedelta(days=10)).date(),
+                        # 30 days: idempotent (the logged split row dedups),
+                        # and a run can be missed for weeks on a sleeping PC.
+                        (utcnow_naive() - timedelta(days=30)).date(),
                     )
                     if split_symbols:
                         logger.info(f"Applied stock splits for {split_symbols}")
@@ -1017,6 +1061,15 @@ class UpdaterService:
             self.configure()
             self.scheduler.start()
             logger.info("AlphaLens updater service started")
+            # The dashboard compares this with the code on disk and says when
+            # the daemon needs a restart to pick up changes.
+            from app.utils.code_version import STARTED_FINGERPRINT, code_changed_since_start
+            db = SessionLocal()
+            try:
+                _record_run(db, "updater_started", True, STARTED_FINGERPRINT)
+            finally:
+                db.close()
+            stale_code_logged = False
             while True:
                 if stop_event and stop_event.wait(60):
                     logger.info("Stop event received")
@@ -1029,7 +1082,14 @@ class UpdaterService:
                 try:
                     self._catch_up_if_stale()
                     self._historical_catch_up_if_due()
+                    self._weekly_catch_up_if_due()
                     self._backup_if_due()
+                    if not stale_code_logged and code_changed_since_start():
+                        stale_code_logged = True
+                        logger.warning(
+                            "Source files changed since this updater started - restart "
+                            "the AlphaLensUpdater task to run the new code"
+                        )
                 except Exception:
                     logger.exception("Minute-loop check failed - continuing")
         except KeyboardInterrupt:

@@ -91,6 +91,22 @@ class SourceStatus:
         return None if self.ok or self.failing_since is None else now - self.failing_since
 
 
+def last_success(db: Session, key: str) -> Optional[datetime]:
+    """Newest successful heartbeat for one source (naive UTC), or None.
+
+    None also covers "nothing in the 30-day retention window".
+    """
+    try:
+        return db.query(func.max(UpdaterRun.finished_at)).filter(
+            UpdaterRun.job_name == f"{PREFIX}{key}",
+            UpdaterRun.success == True,  # noqa: E712
+        ).scalar()
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"Could not read last success for {key}: {e}")
+        return None
+
+
 def source_statuses(db: Session) -> list[SourceStatus]:
     """Status of every source that has recorded at least once.
 

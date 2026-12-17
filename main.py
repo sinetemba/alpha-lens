@@ -14,6 +14,7 @@ from app.database.init_db import init_database
 from app.config.settings import settings
 from loguru import logger
 from app.utils.logging_setup import configure_logging
+import app.utils.code_version  # noqa: F401 - fingerprint the code this process loaded
 
 # Must be the first Streamlit command in the script - the cache_resource
 # spinner below already counts as one.
