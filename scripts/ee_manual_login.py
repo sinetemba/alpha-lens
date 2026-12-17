@@ -39,21 +39,38 @@ _UA = (
 )
 
 
+def _on_platform(url: str) -> bool:
+    """A signed-in platform page: on platform.easyequities.io and off any
+    login/OIDC path (logged-out visits bounce to identity.openeasy.io)."""
+    url = (url or "").lower()
+    return (
+        "platform.easyequities.io" in url
+        and "login" not in url
+        and "/connect/" not in url
+        and "signin" not in url
+    )
+
+
 def _logged_in(context) -> bool:
-    """True when AccountOverview renders - logged-out requests redirect onto
-    the EasyID login flow, so the final URL must stay on the platform and
-    off any login/connect path."""
+    """True once a window shows a signed-in platform page.
+
+    The page URL is the reliable signal: the sign-in finishes with an OIDC
+    form_post that only a real page executes, so an APIRequestContext probe
+    of /AccountOverview alone never saw a signed-in 200 (2026-12-18: the
+    user signed in, the script kept waiting and nothing was saved). The
+    request probe stays as a fallback for an already-signed-in profile.
+    """
+    for page in context.pages:
+        try:
+            if _on_platform(page.url) and "error" not in (page.title() or "").lower():
+                return True
+        except Exception:
+            continue
     try:
         r = context.request.get(PROBE, headers={"User-Agent": _UA})
     except Exception:
         return False
-    final = r.url.lower()
-    return (
-        r.status == 200
-        and "easyequities.io" in final
-        and "login" not in final
-        and "/connect/" not in final
-    )
+    return r.status == 200 and _on_platform(r.url)
 
 
 def _launch_context(p):
@@ -98,10 +115,19 @@ def main() -> int:
             )
 
             deadline = time.time() + WAIT_SECONDS
+            next_status = time.time() + 30
             while time.time() < deadline:
-                if page.is_closed() or not context.pages:
-                    print("\nBrowser closed before sign-in - no cookies saved.")
+                if not context.pages:
+                    print(
+                        "\nBrowser closed before sign-in was detected - no cookies "
+                        "saved. Keep the window open until this script says "
+                        "'Signed in'."
+                    )
                     return 1
+                if time.time() >= next_status:
+                    next_status = time.time() + 30
+                    urls = ", ".join(pg.url.split("?")[0] for pg in context.pages)
+                    print(f"  still waiting - window shows: {urls}", flush=True)
                 if _logged_in(context):
                     cookies = [
                         c for c in context.cookies()
@@ -121,7 +147,10 @@ def main() -> int:
             print("\nTimed out waiting for sign-in - no cookies saved.")
             return 1
         finally:
-            context.close()
+            try:
+                context.close()
+            except Exception:
+                pass  # the user already closed the window
 
 
 if __name__ == "__main__":

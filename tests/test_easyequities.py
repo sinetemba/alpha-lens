@@ -160,13 +160,15 @@ def test_get_all_holdings_aggregates_accounts(monkeypatch):
     account.name = "ZAR"
     account.trading_currency_id = "ZAR"
     client = MagicMock()
-    client.accounts.list.return_value = [account]
-    client.accounts.holdings.return_value = [raw_holding]
 
     collector = EasyEquitiesCollector()
     collector.enabled = True
     monkeypatch.setattr(collector, "_get_client", lambda: client)
     monkeypatch.setattr(collector, "_login", lambda c: True)
+    # Accounts/holdings come from the collector's own parsers of the
+    # redesigned pages (the library's scrapers broke on 2026-12-18).
+    monkeypatch.setattr(collector, "_accounts", lambda c: [account])
+    monkeypatch.setattr(collector, "_account_holdings", lambda c, acct_id: [raw_holding])
 
     result = collector.get_all_holdings()
     assert len(result) == 1

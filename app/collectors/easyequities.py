@@ -332,6 +332,62 @@ class EasyEquitiesCollector:
             raise AuthError(
                 "EasyEquities login rejected: platform still redirects to sign-in")
 
+    def _fetch_page(self, client, path: str) -> str:
+        """GET a platform page; a bounce onto the EasyID login means the
+        harvested session expired (AuthError - never retried)."""
+        response = client.session.get(client._url(path))
+        response.raise_for_status()
+        final = (response.url or "").lower()
+        if "openeasy.io" in final or "/account/login" in final:
+            self.saved_session_expired = True
+            self._client_authenticated = False
+            raise AuthError("EasyEquities session expired - re-run scripts/ee_manual_login.py")
+        return response.text
+
+    def _accounts(self, client) -> list:
+        """Trust accounts, parsed from the redesigned overview page.
+
+        `client.accounts.list()` asserts the old "My Investments" wording and
+        then finds nothing in the new markup (2026-12-18) - see
+        collectors/easyequities_pages.py. The library parser is kept as a
+        fallback in case the old layout is ever served again.
+        """
+        from easy_equities_client import constants
+        from easy_equities_client.accounts.parsers import AccountOverviewParser
+        from app.collectors.easyequities_pages import parse_accounts
+
+        page = self._fetch_page(client, constants.PLATFORM_ACCOUNT_OVERVIEW_PATH)
+        accounts = parse_accounts(page) or AccountOverviewParser(page).extract_accounts()
+        if not accounts:
+            raise RuntimeError(
+                "EasyEquities account overview had no accounts - page layout changed?"
+            )
+        return accounts
+
+    def _account_holdings(self, client, account_id: str) -> list:
+        """Library-shaped holding dicts (string amounts + `shares`) for one account."""
+        from easy_equities_client import constants
+        from app.collectors.easyequities_pages import parse_holding_shares, parse_holdings
+
+        client.accounts._switch_account(account_id)
+        page = self._fetch_page(client, constants.PLATFORM_HOLDINGS_PATH)
+        holdings = parse_holdings(page)
+        if not holdings and "holding-inner-container" in page:
+            # Old layout - the library still knows it (incl. share counts).
+            return client.accounts.holdings(account_id, include_shares=True)
+        for holding in holdings:
+            shares = None
+            if holding.get("view_url"):
+                shares = parse_holding_shares(self._fetch_page(client, holding["view_url"]))
+            if shares is None:
+                # A zero share count would make the sync treat the position
+                # as sold - fail the account instead.
+                raise RuntimeError(
+                    f"EasyEquities share count missing for {holding.get('contract_code') or holding.get('name')}"
+                )
+            holding["shares"] = shares
+        return holdings
+
     def list_accounts(self) -> Optional[List[Dict]]:
         """List the trust accounts (e.g. ZAR, TFSA, USD) on the EasyEquities profile."""
         client = self._get_client()
@@ -339,7 +395,7 @@ class EasyEquitiesCollector:
             return None
 
         def _do_list():
-            accounts = client.accounts.list()
+            accounts = self._accounts(client)
             parsed = [
                 {"id": a.id, "name": a.name, "trading_currency_id": a.trading_currency_id}
                 for a in accounts
@@ -356,7 +412,7 @@ class EasyEquitiesCollector:
             return None
 
         def _do_get():
-            holdings = client.accounts.holdings(account_id, include_shares=True)
+            holdings = self._account_holdings(client, account_id)
             parsed = [self._parse_holding(h) for h in holdings]
             logger.info(f"EasyEquities returned {len(parsed)} holding(s) for account {account_id}")
             return parsed
@@ -371,9 +427,9 @@ class EasyEquitiesCollector:
 
         def _do_get_all():
             parsed_holdings = []
-            for account in client.accounts.list():
+            for account in self._accounts(client):
                 account_name = account.name or ""
-                holdings = client.accounts.holdings(account.id, include_shares=True)
+                holdings = self._account_holdings(client, account.id)
                 for holding in holdings:
                     parsed = self._parse_holding(holding)
                     parsed["account_name"] = account_name
@@ -389,7 +445,9 @@ class EasyEquitiesCollector:
         if not client or not self._login(client):
             return None
 
-        accounts = self._call_with_retry("EasyEquities list accounts for funds", client.accounts.list)
+        accounts = self._call_with_retry(
+            "EasyEquities list accounts for funds", lambda: self._accounts(client)
+        )
         if not accounts:
             return None
 
@@ -454,32 +512,53 @@ class EasyEquitiesCollector:
         except ValueError:
             return None
 
+    # Lines that mention cash but are NOT spendable funds - the valuations
+    # payload lists "Total Interest on Free Cash" (NetInterestOnCashItems)
+    # before FundSummaryItems' "Your Funds to Invest", and the first-match
+    # search returned the R74 interest instead of R671 funds (2026-12-18).
+    _FUNDS_EXCLUDE = ("interest", "fee", "vat", "cost", "accrual", "unsettled", "locked")
+
     @staticmethod
     def _extract_funds_to_invest(data) -> Optional[float]:
-        """Recursively search a valuations JSON for a 'Funds to Invest' style line item."""
+        """Find the 'Funds to Invest' line item in a valuations JSON.
+
+        Keywords are tried in priority order over the WHOLE payload (exact
+        "funds to invest" first, loose "cash" last), so a broader keyword
+        earlier in the payload can't shadow the real line.
+        """
+        for keyword in EasyEquitiesCollector._FUNDS_KEYWORDS:
+            result = EasyEquitiesCollector._find_funds_item(data, keyword)
+            if result is not None:
+                return result
+        return None
+
+    @staticmethod
+    def _find_funds_item(data, keyword: str) -> Optional[float]:
+        def matches(label) -> bool:
+            text = str(label).lower()
+            return keyword in text and not any(x in text for x in EasyEquitiesCollector._FUNDS_EXCLUDE)
+
         if isinstance(data, dict):
             # Some endpoints return { "Funds to Invest": "R 123.45" }
             for key, value in data.items():
-                if isinstance(key, str) and any(k in key.lower() for k in EasyEquitiesCollector._FUNDS_KEYWORDS):
+                if isinstance(key, str) and matches(key) and not isinstance(value, (dict, list)):
                     parsed = EasyEquitiesCollector._parse_funds_value(value)
                     if parsed is not None:
                         return parsed
-
             # Others return [ { "Label": "Funds to Invest", "Value": "R 123.45" } ]
             label = data.get("Label", "")
             value = data.get("Value")
-            if label and value is not None and any(k in str(label).lower() for k in EasyEquitiesCollector._FUNDS_KEYWORDS):
+            if label and value is not None and matches(label):
                 parsed = EasyEquitiesCollector._parse_funds_value(value)
                 if parsed is not None:
                     return parsed
-
             for value in data.values():
-                result = EasyEquitiesCollector._extract_funds_to_invest(value)
+                result = EasyEquitiesCollector._find_funds_item(value, keyword)
                 if result is not None:
                     return result
         elif isinstance(data, list):
             for item in data:
-                result = EasyEquitiesCollector._extract_funds_to_invest(item)
+                result = EasyEquitiesCollector._find_funds_item(item, keyword)
                 if result is not None:
                     return result
         return None
